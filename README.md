@@ -1,5 +1,7 @@
 # Glimpse (Quick-look) Pre-Release v0.8
 
+![Project Logo](icons/window.png)
+
 Spacebar file preview, like macOS Quick Look, for **Windows** and **Linux**. A tray icon, no dashboard.
 
 | Platform | Built by CI | Trigger |
