@@ -48,7 +48,8 @@ fn search_pages(pages: &PdfPages, job: &mut SearchJob, count: u32) -> Vec<PdfHit
         }
         let Ok(text) = page.text() else { continue };
         let options = PdfSearchOptions::new().match_case(job.case);
-        let mut search = text.search(&job.query, &options);
+        // pdfium-render 0.8.37: `search` returns a Result (older versions returned the search directly).
+        let Ok(search) = text.search(&job.query, &options) else { continue };
         while let Some(segments) = search.find_next() {
             let mut rects = Vec::new();
             for segment in segments.iter() {

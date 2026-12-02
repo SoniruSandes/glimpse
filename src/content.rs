@@ -1259,7 +1259,7 @@ impl PdfView {
                                 .expand(1.0);
                                 if is_current {
                                     ui.painter().rect_filled(word, 2.0, Color32::from_rgba_unmultiplied(255, 140, 0, 130));
-                                    ui.painter().rect_stroke(word, 2.0, egui::Stroke::new(1.5, Color32::from_rgb(255, 140, 0)));
+                                    ui.painter().rect_stroke(word, 2.0, egui::Stroke::new(1.5_f32, Color32::from_rgb(255, 140, 0)));
                                 } else {
                                     ui.painter().rect_filled(word, 2.0, Color32::from_rgba_unmultiplied(255, 215, 0, 95));
                                 }
