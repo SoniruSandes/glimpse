@@ -73,6 +73,50 @@ mod win {
         WINDOW.load(Ordering::Relaxed)
     }
 
+    /// Show or hide this window's taskbar button (the same shell call winit uses for "skip taskbar").
+    /// Only an unpinned preview hides it: it is a quick peek and should not add a button to the taskbar.
+    pub fn set_taskbar(visible: bool) {
+        use windows::Win32::{
+            System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED},
+            UI::Shell::{ITaskbarList, TaskbarList},
+        };
+        let raw = WINDOW.load(Ordering::Relaxed);
+        if raw == 0 {
+            return;
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // already initialised by the window library: harmless
+            let list: ITaskbarList = match CoCreateInstance(&TaskbarList, None, CLSCTX_ALL) {
+                Ok(list) => list,
+                Err(_) => return,
+            };
+            if list.HrInit().is_err() {
+                return;
+            }
+            let hwnd = HWND(raw as *mut c_void);
+            let _ = if visible { list.AddTab(hwnd) } else { list.DeleteTab(hwnd) };
+        }
+    }
+
+    /// The usable area of the primary screen (without the taskbar) in physical pixels: (left, top, right, bottom).
+    pub fn work_area() -> Option<(i32, i32, i32, i32)> {
+        #[repr(C)]
+        struct Rect {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn SystemParametersInfoW(action: u32, param: u32, pv: *mut Rect, flags: u32) -> i32;
+        }
+        let mut rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        const SPI_GETWORKAREA: u32 = 0x0030;
+        let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rect, 0) } != 0;
+        ok.then_some((rect.left, rect.top, rect.right, rect.bottom))
+    }
+
     /// Windows 11: round the corners of the borderless window. Silently does nothing on older Windows.
     pub fn round_corners(hwnd: isize) {
         use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
@@ -108,7 +152,28 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{round_corners, set_window, start_watchdog, window_hwnd};
+pub use win::{round_corners, set_taskbar, set_window, start_watchdog, window_hwnd, work_area};
+
+/// True once the window handle is known (Windows); always true elsewhere.
+#[cfg(windows)]
+pub fn window_hwnd_known() -> bool {
+    window_hwnd() != 0
+}
+
+#[cfg(not(windows))]
+pub fn window_hwnd_known() -> bool {
+    true
+}
 
 #[cfg(not(windows))]
 pub fn start_watchdog() {}
+
+/// Linux has no simple call for this: the caller falls back to the monitor size.
+#[cfg(not(windows))]
+pub fn work_area() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+/// Linux: the window manager decides; nothing to do.
+#[cfg(not(windows))]
+pub fn set_taskbar(_visible: bool) {}

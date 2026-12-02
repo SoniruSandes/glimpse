@@ -1,0 +1,10 @@
+{
+  "name": "previewer",
+  "version": "0.1.0",
+  "description": "Ask the running Glimpse / Quick Look previewer to show a file (Node.js / Electron client, no dependencies)",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "engines": { "node": ">=14" },
+  "files": ["index.js", "index.d.ts"],
+  "license": "UNLICENSED"
+}

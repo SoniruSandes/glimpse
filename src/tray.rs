@@ -5,10 +5,8 @@ use tray_icon::{
     Icon, TrayIconBuilder,
 };
 
-use crate::{launcher, settings};
+use crate::{launcher, pathsetup, settings};
 
-#[cfg(windows)]
-const ENABLED_LABEL: &str = "Enabled (Space in Explorer / desktop)";
 #[cfg(not(windows))]
 const ENABLED_LABEL: &str = "Enabled (Space in GNOME Files)";
 
@@ -30,25 +28,78 @@ pub fn run() {
         return;
     };
 
+    start_ipc();
+    pathsetup::apply(); // every start (so the first launch too): make `previewer` work in any terminal, silently
+
     let menu = Menu::new();
+    // Windows: Space on the desktop and Space in File Explorer are separate switches. Linux: one (GNOME Files).
+    #[cfg(windows)]
+    let desktop = CheckMenuItem::new("Enable on desktop", true, settings::desktop_enabled(), None);
+    #[cfg(windows)]
+    let explorer = CheckMenuItem::new("Enable in File Explorer", true, settings::explorer_enabled(), None);
+    #[cfg(not(windows))]
     let enabled = CheckMenuItem::new(ENABLED_LABEL, true, settings::enabled(), None);
     let always_pin = CheckMenuItem::new("Always pin previews", true, settings::always_pin(), None);
+    let hide_status = CheckMenuItem::new("Hide status bar", true, settings::hide_status_bar(), None);
     let startup = CheckMenuItem::new("Start at login", true, autostart_enabled(), None);
     let quit = MenuItem::new("Quit", true, None);
-    let _ = menu.append_items(&[&enabled, &always_pin, &startup, &PredefinedMenuItem::separator(), &quit]);
+    #[cfg(windows)]
+    let _ = menu.append_items(&[
+        &desktop,
+        &explorer,
+        &PredefinedMenuItem::separator(),
+        &always_pin,
+        &hide_status,
+        &startup,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ]);
+    #[cfg(not(windows))]
+    let _ = menu.append_items(&[
+        &enabled,
+        &PredefinedMenuItem::separator(),
+        &always_pin,
+        &hide_status,
+        &startup,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ]);
 
-    let (enabled_id, pin_id, startup_id, quit_id) =
-        (enabled.id().clone(), always_pin.id().clone(), startup.id().clone(), quit.id().clone());
+    #[cfg(windows)]
+    let (desktop_id, explorer_id) = (desktop.id().clone(), explorer.id().clone());
+    #[cfg(not(windows))]
+    let enabled_id = enabled.id().clone();
+    let (pin_id, hide_id, startup_id, quit_id) = (
+        always_pin.id().clone(),
+        hide_status.id().clone(),
+        startup.id().clone(),
+        quit.id().clone(),
+    );
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         // The check marks flip natively; keep our settings in step with them.
         if event.id == quit_id {
             quit_event_loop();
-        } else if event.id == enabled_id {
-            settings::set_enabled(!settings::enabled());
+        } else if event.id == hide_id {
+            settings::set_hide_status_bar(!settings::hide_status_bar());
         } else if event.id == pin_id {
             settings::set_always_pin(!settings::always_pin());
         } else if event.id == startup_id {
             set_autostart(!autostart_enabled());
+        } else {
+            #[cfg(windows)]
+            {
+                if event.id == desktop_id {
+                    settings::set_desktop_enabled(!settings::desktop_enabled());
+                } else if event.id == explorer_id {
+                    settings::set_explorer_enabled(!settings::explorer_enabled());
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if event.id == enabled_id {
+                    settings::set_enabled(!settings::enabled());
+                }
+            }
         }
     }));
 
@@ -58,16 +109,34 @@ pub fn run() {
         .with_icon(load_icon().unwrap_or_else(make_icon))
         .build()
     else {
+        crate::ipc::stop();
         return;
     };
 
     event_loop();
+    crate::ipc::stop();
 
     #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx(hook_handle);
     }
     launcher::close_current();
+}
+
+// ---- other programs asking for a preview ----
+
+/// The IPC listener (`ipc.rs`) hands valid requests to the preview engine (`launcher`). It is independent of the
+/// "Enable" switches, which only control the Space key.
+fn start_ipc() {
+    use crate::ipc::{self, Action};
+    let handler: ipc::Handler = std::sync::Arc::new(|action| match action {
+        Action::Open { path, new_window, pin } => launcher::open(path, new_window, pin),
+        Action::Close => {
+            launcher::close_current();
+            Ok(())
+        }
+    });
+    let _ = ipc::start(handler); // no listener: the app still works, other programs just can't reach it
 }
 
 // ---- event loop ----

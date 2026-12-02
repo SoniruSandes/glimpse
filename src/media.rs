@@ -233,6 +233,8 @@ fn render_loop(api: &'static Api, render: usize, shared: Arc<Shared>) {
 pub enum WindowHint {
     /// A compact player window.
     Audio,
+    /// The mini player: just the file name, seek bar and controls, in the bottom right corner of the screen.
+    Mini,
     /// Same shape as the picture, so there are no black bars. (display width, height of the video)
     Video { w: f32, h: f32 },
 }
@@ -265,6 +267,12 @@ pub struct MediaView {
     /// None until mpv has opened the file; then whether it has a real video track.
     /// (A .webm or .mkv can be audio only; cover art doesn't count as video.)
     has_video: Option<bool>,
+    /// When the first frame was drawn (to give mpv a moment to list the tracks).
+    first_seen: Option<f64>,
+    /// Audio only: the small player (file name, seek bar, controls).
+    mini: bool,
+    /// The file's name, shown in the mini player.
+    name: String,
     video_size: Option<(f32, f32)>,
     seek_drag: Option<f64>,
     title: String,
@@ -301,6 +309,9 @@ impl MediaView {
             thread: None,
             texture: None,
             has_video: None,
+            first_seen: None,
+            mini: false,
+            name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             video_size: None,
             seek_drag: None,
             title: String::new(),
@@ -423,10 +434,63 @@ impl MediaView {
     /// The window shape this media wants (audio: a small player; video: the picture's shape).
     pub fn window_hint(&self) -> Option<WindowHint> {
         match self.has_video {
-            Some(false) => Some(WindowHint::Audio),
+            Some(false) => Some(if self.mini { WindowHint::Mini } else { WindowHint::Audio }),
             Some(true) => self.video_size.map(|(w, h)| WindowHint::Video { w, h }),
             None => None,
         }
+    }
+
+    /// Look at every track mpv found in the file. `Some(true)`: a real video track; `Some(false)`: audio only;
+    /// `None`: the track list isn't there yet.
+    ///
+    /// A video track counts when it is not cover art (`albumart`) and either is not a still picture (`image`) or has
+    /// a frame rate, so an mp3 / m4a with an embedded cover stays audio and a .webm / .mkv / .mp4 with moving
+    /// pictures is video.
+    fn probe_kind(&self) -> Option<bool> {
+        let count = self.get_f64("track-list/count")? as usize;
+        if count == 0 {
+            return None;
+        }
+        let (mut audio, mut video) = (false, false);
+        for i in 0..count.min(64) {
+            match self.get_string(&format!("track-list/{i}/type")).as_deref() {
+                Some("video") => {
+                    let flag = |name: &str| self.get_string(&format!("track-list/{i}/{name}")).map_or(false, |v| v == "yes");
+                    let fps = self.get_f64(&format!("track-list/{i}/demux-fps")).unwrap_or(0.0);
+                    if !flag("albumart") && (!flag("image") || fps > 1.0) {
+                        video = true;
+                    }
+                }
+                Some("audio") => audio = true,
+                _ => {}
+            }
+        }
+        if video {
+            Some(true)
+        } else if audio {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn current_track_is_video(&self) -> bool {
+        let has_track = self.get_string("current-tracks/video/id").is_some();
+        let cover = self.get_string("current-tracks/video/albumart").map(|v| v == "yes").unwrap_or(false);
+        has_track && !cover
+    }
+
+    /// Audio only (no real video track): the title bar then offers the mini player.
+    pub fn is_audio(&self) -> bool {
+        self.has_video == Some(false)
+    }
+
+    pub fn is_mini(&self) -> bool {
+        self.mini && self.has_video == Some(false)
+    }
+
+    pub fn set_mini(&mut self, on: bool) {
+        self.mini = on;
     }
 
     fn show_osd(&mut self, text: String, now: f64) {
@@ -461,11 +525,19 @@ impl MediaView {
             volume: self.get_f64("volume").unwrap_or(80.0),
         };
 
-        if self.has_video.is_none() && self.dur > 0.0 {
-            // The file is open: is there a video track (and not just cover art)?
-            let has_track = self.get_string("current-tracks/video/id").is_some();
-            let cover = self.get_string("current-tracks/video/albumart").map(|v| v == "yes").unwrap_or(false);
-            self.has_video = Some(has_track && !cover);
+        if self.has_video.is_none() {
+            // Audio or video? Decided from the file's own track list, and only once mpv has filled it in (the
+            // duration is known a moment before the tracks are chosen: deciding on that made some videos look like
+            // audio).
+            let first = *self.first_seen.get_or_insert(now);
+            self.has_video = self.probe_kind().or_else(|| {
+                // Safety net for an odd file whose track list never shows up: after a few seconds use the playing track.
+                if now - first > 4.0 && self.dur > 0.0 {
+                    Some(self.current_track_is_video())
+                } else {
+                    None
+                }
+            });
         }
         if self.has_video == Some(true) && self.video_size.is_none() {
             let size = |w: Option<f64>, h: Option<f64>| match (w, h) {
@@ -542,6 +614,7 @@ impl MediaView {
 
         match self.has_video {
             Some(true) => self.video_surface(ui, &ctx, area, &state, now, &mut acts),
+            Some(false) if self.mini => self.mini_panel(ui, area, &state, &mut acts),
             Some(false) => self.audio_panel(ui, area, &state, &mut acts),
             None => {
                 ui.painter().text(
@@ -638,6 +711,46 @@ impl MediaView {
         } else if hover.is_some() && !state.paused {
             ctx.set_cursor_icon(CursorIcon::None);
         }
+    }
+
+    /// The mini player: the file name (drag it to move the window) with "back" and "close" buttons, and under it the
+    /// seek bar, play / pause, mute and volume.
+    fn mini_panel(&mut self, ui: &mut egui::Ui, area: Rect, state: &PlayState, acts: &mut Actions) {
+        let ctx = ui.ctx().clone();
+        let top = Rect::from_min_size(area.min, vec2(area.width(), 36.0));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top.shrink2(vec2(10.0, 3.0))), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let width = (ui.available_width() - 2.0 * 36.0 - 4.0).max(10.0);
+                let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click_and_drag());
+                ui.painter().text(
+                    rect.left_center() + vec2(2.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    icons::MUSIC_NOTE,
+                    FontId::new(16.0, theme::icon_family()),
+                    Color32::from_rgb(168, 158, 255),
+                );
+                let name = if self.name.is_empty() { self.title.as_str() } else { self.name.as_str() };
+                ui.painter().with_clip_rect(rect).text(
+                    rect.left_center() + vec2(24.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    name,
+                    FontId::proportional(13.5),
+                    Color32::from_gray(235),
+                );
+                if response.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if theme::icon_button(ui, icons::ARROWS_OUT, "Back to the full player", false, true).clicked() {
+                    self.mini = false;
+                }
+                if theme::icon_button(ui, icons::X, "Close", false, true).clicked() {
+                    crate::window::fast_exit();
+                }
+            });
+        });
+        let controls = Rect::from_min_max(pos2(area.min.x, area.min.y + 36.0), area.max);
+        self.controls(ui, controls, state, acts, 1.0);
     }
 
     /// A compact player: a cover tile and the title on top, the controls underneath.

@@ -42,23 +42,56 @@ pub fn toggle(path: PathBuf, via_shortcut: bool) {
         }
     }
 
-    let Ok(exe) = std::env::current_exe() else { return };
+    if let Ok(child) = spawn(&path, via_shortcut, false) {
+        *current = Some((child, path));
+    }
+}
+
+/// Start the preview window process for `path`.
+fn spawn(path: &PathBuf, via_shortcut: bool, pin: bool) -> std::io::Result<Child> {
+    let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
-    if settings::always_pin() {
+    if pin || settings::always_pin() {
         command.arg("--always-pin");
+    }
+    if settings::hide_status_bar() {
+        command.arg("--no-status-bar");
     }
     if via_shortcut {
         command.arg("--via-shortcut");
     }
-    command.arg("--preview").arg(&path);
-    if let Ok(child) = command.spawn() {
-        #[cfg(windows)]
-        unsafe {
-            // Let the new process take keyboard focus.
-            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
-        }
-        *current = Some((child, path));
+    command.arg("--preview").arg(path);
+    let child = command.spawn()?;
+    #[cfg(windows)]
+    unsafe {
+        // Let the new process take keyboard focus.
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
     }
+    Ok(child)
+}
+
+/// Show `path` because another program asked (see `ipc.rs`). Unlike `toggle` this never closes the preview that is
+/// already showing the same file:
+///  * the file that is showing is replaced by the new one (a preview you pinned by hand is left open next to it);
+///  * with `new_window` nothing is closed, the new preview is added;
+///  * asking again for the file that is already showing does nothing.
+pub fn open(path: PathBuf, new_window: bool, pin: bool) -> Result<(), String> {
+    let mut current = CURRENT.lock().map_err(|_| "the preview list is locked".to_string())?;
+    if let Some((mut child, previous)) = current.take() {
+        if matches!(child.try_wait(), Ok(None)) {
+            if new_window || is_hand_pinned(&child) {
+                drop(child); // detach: it keeps running as a normal window
+            } else if previous == path {
+                *current = Some((child, previous));
+                return Ok(());
+            } else {
+                kill(&mut child);
+            }
+        }
+    }
+    let child = spawn(&path, false, pin).map_err(|e| format!("couldn't start the preview window: {e}"))?;
+    *current = Some((child, path));
+    Ok(())
 }
 
 /// Close the current preview (unless pinned by hand). Used on quit and by D-Bus "Close".

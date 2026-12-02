@@ -13,7 +13,8 @@ use eframe::egui::{self, vec2, Align2, Color32, FontId, Margin, Rect, RichText, 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::{
-    content::{text_ui, Chip},
+    content::{text_ui, Chip, TextFind},
+    find::FindBar,
     highlight, icons, theme,
 };
 
@@ -899,9 +900,10 @@ pub struct MarkdownView {
     /// (footnote number, top-level block index)
     footnote_blocks: Vec<(usize, usize)>,
     block_texts: Vec<String>,
-    find_open: bool,
-    find_text: String,
-    find_focus: bool,
+    /// Find (Ctrl+F) in the rendered view: matches are whole blocks (the text is kept lower-case, so no "match case").
+    find: FindBar,
+    /// Find in the Source view.
+    src_find: TextFind,
     hits: Vec<usize>,
     hit_pos: usize,
     /// Top of each top-level block, from the last frame (scroll-content coordinates).
@@ -963,9 +965,8 @@ impl MarkdownView {
             headings,
             footnote_blocks,
             block_texts,
-            find_open: false,
-            find_text: String::new(),
-            find_focus: false,
+            find: FindBar::without_case(),
+            src_find: TextFind::default(),
             hits: Vec::new(),
             hit_pos: 0,
             block_y: Vec::new(),
@@ -997,17 +998,17 @@ impl MarkdownView {
         }
     }
 
-    fn toggle_find(&mut self) {
-        self.find_open = !self.find_open;
-        if self.find_open {
-            self.find_focus = true;
+    /// Is the Find box open (Esc then closes it instead of the window).
+    pub fn find_open(&self) -> bool {
+        if self.source {
+            self.src_find.is_open()
         } else {
-            self.hits.clear();
+            self.find.open
         }
     }
 
     fn run_find(&mut self) {
-        let query = self.find_text.trim().to_lowercase();
+        let query = self.find.query.trim().to_lowercase();
         self.hits = if query.is_empty() {
             Vec::new()
         } else {
@@ -1024,6 +1025,8 @@ impl MarkdownView {
             .iter()
             .position(|&i| self.block_y.get(i).map_or(false, |y| *y + 4.0 >= self.offset_y))
             .unwrap_or(0);
+        self.find.count = self.hits.len();
+        self.find.current = self.hit_pos;
         self.jump_to_hit();
     }
 
@@ -1058,9 +1061,6 @@ impl MarkdownView {
                 if theme::icon_button(ui, icons::LIST_BULLETS, "Outline", self.outline_open, has_outline).clicked() {
                     self.outline_open = !self.outline_open;
                 }
-                if theme::icon_button(ui, icons::MAGNIFYING_GLASS, "Find (Ctrl+F)", self.find_open, true).clicked() {
-                    self.toggle_find();
-                }
             }
             ui.add_space(6.0);
             ui.label(RichText::new(name).size(15.0));
@@ -1069,13 +1069,13 @@ impl MarkdownView {
         ui.add_space(2.0);
 
         if self.source {
-            text_ui(ui, &self.lines, self.hl.as_deref());
+            text_ui(ui, &self.lines, self.hl.as_deref(), &mut self.src_find);
             return;
         }
 
-        // Ctrl+F, text size (Ctrl/Alt +/-, Alt+0 resets, Ctrl+wheel / pinch).
+        // Text size (Ctrl/Alt +/-, Alt+0 resets, Ctrl+wheel / pinch).
         let area_hovered = ui.rect_contains_pointer(ui.available_rect_before_wrap());
-        let (find_key, zoom, reset) = ctx.input(|i| {
+        let (zoom, reset) = ctx.input(|i| {
             let modifier = i.modifiers.ctrl || i.modifiers.alt;
             let mut factor = if area_hovered { i.zoom_delta() } else { 1.0 };
             if modifier && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
@@ -1084,69 +1084,26 @@ impl MarkdownView {
             if modifier && i.key_pressed(egui::Key::Minus) {
                 factor /= 1.1;
             }
-            (
-                i.modifiers.command && i.key_pressed(egui::Key::F),
-                factor,
-                modifier && i.key_pressed(egui::Key::Num0),
-            )
+            (factor, modifier && i.key_pressed(egui::Key::Num0))
         });
-        if find_key {
-            if self.find_open {
-                self.find_focus = true;
-            } else {
-                self.toggle_find();
+
+        // Find (Ctrl+F): the box, then what it asked for.
+        self.find.ui(&ctx, ui.available_rect_before_wrap(), ui.id().with("md_find"));
+        if !self.find.open {
+            if !self.hits.is_empty() {
+                self.hits.clear();
+            }
+        } else {
+            if self.find.take_changed() {
+                self.run_find();
+            }
+            let step = self.find.take_step();
+            if step != 0 && !self.hits.is_empty() {
+                self.step_hit(step > 0);
+                self.find.current = self.hit_pos;
             }
         }
         self.scale = if reset { 1.0 } else { (self.scale * zoom).clamp(0.6, 2.2) };
-
-        if self.find_open {
-            ui.horizontal(|ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.find_text)
-                        .hint_text("Find in document")
-                        .desired_width(240.0),
-                );
-                if self.find_focus {
-                    edit.request_focus();
-                    self.find_focus = false;
-                }
-                if edit.changed() {
-                    self.run_find();
-                }
-                if edit.lost_focus() {
-                    let (enter, escape, shift) = ctx.input(|i| {
-                        (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape), i.modifiers.shift)
-                    });
-                    if enter {
-                        self.step_hit(!shift);
-                        edit.request_focus();
-                    }
-                    if escape {
-                        self.toggle_find();
-                    }
-                }
-                let count = if self.hits.is_empty() {
-                    if self.find_text.trim().is_empty() {
-                        String::new()
-                    } else {
-                        "No matches".to_string()
-                    }
-                } else {
-                    format!("{} / {}", self.hit_pos + 1, self.hits.len())
-                };
-                ui.label(RichText::new(count).weak());
-                if theme::icon_button(ui, icons::CARET_UP, "Previous (Shift+Enter)", false, !self.hits.is_empty()).clicked() {
-                    self.step_hit(false);
-                }
-                if theme::icon_button(ui, icons::CARET_DOWN, "Next (Enter)", false, !self.hits.is_empty()).clicked() {
-                    self.step_hit(true);
-                }
-                if theme::icon_button(ui, icons::X, "Close find", false, true).clicked() {
-                    self.toggle_find();
-                }
-            });
-            ui.add_space(2.0);
-        }
 
         // Outline: the headings, click to jump; the section on screen is highlighted.
         let mut outline_click: Option<usize> = None;
@@ -1187,7 +1144,7 @@ impl MarkdownView {
 
         // The document itself.
         let scroll_to = self.scroll_to.take();
-        let hits = self.hits.clone();
+        let hits = if self.find.open { self.hits.clone() } else { Vec::new() };
         let current_hit = self.hits.get(self.hit_pos).copied();
         let mut new_block_y: Vec<f32> = Vec::new();
         let mut new_offset = self.offset_y;
@@ -1334,7 +1291,7 @@ fn block_ui(ui: &mut egui::Ui, block: &MdBlock, env: Env) {
         MdBlock::Meta(text) => {
             egui::Frame::none()
                 .fill(CODE_BG)
-                .stroke(Stroke::new(1.0, BORDER))
+                .stroke(Stroke::new(1.0_f32, BORDER))
                 .rounding(egui::Rounding::same(6.0))
                 .inner_margin(Margin::same(12.0))
                 .show(ui, |ui| {
@@ -1419,7 +1376,7 @@ fn block_ui(ui: &mut egui::Ui, block: &MdBlock, env: Env) {
         }
         MdBlock::Details { summary, open, blocks } => {
             egui::Frame::none()
-                .stroke(Stroke::new(1.0, BORDER))
+                .stroke(Stroke::new(1.0_f32, BORDER))
                 .rounding(egui::Rounding::same(6.0))
                 .inner_margin(Margin::symmetric(12.0, 6.0))
                 .show(ui, |ui| {
@@ -1475,11 +1432,11 @@ fn marker_ui(ui: &mut egui::Ui, number: Option<u64>, task: Option<bool>, env: En
         if done {
             painter.rect_filled(boxed, 3.0, theme::ACCENT);
             let c = boxed.center();
-            let stroke = Stroke::new(2.0, Color32::WHITE);
+            let stroke = Stroke::new(2.0_f32, Color32::WHITE);
             painter.line_segment([c + vec2(-4.0, 0.5), c + vec2(-1.0, 3.5)], stroke);
             painter.line_segment([c + vec2(-1.0, 3.5), c + vec2(4.5, -3.5)], stroke);
         } else {
-            painter.rect_stroke(boxed, 3.0, Stroke::new(1.5, BORDER));
+            painter.rect_stroke(boxed, 3.0, Stroke::new(1.5_f32, BORDER));
         }
         return;
     }
@@ -1500,7 +1457,7 @@ fn cell_ui(ui: &mut egui::Ui, spans: Option<&Vec<Span>>, header: bool, shade: bo
     let fill = if shade { CODE_BG } else { Color32::TRANSPARENT };
     egui::Frame::none()
         .fill(fill)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .inner_margin(Margin::symmetric(12.0, 6.0))
         .show(ui, |ui| {
             ui.set_width((col_w - 25.0).max(40.0));

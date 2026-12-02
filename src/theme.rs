@@ -157,7 +157,7 @@ pub fn floating_pager(
             egui::Frame::none()
                 .fill(Color32::from_rgba_unmultiplied(36, 36, 43, 238))
                 .rounding(Rounding::same(22.0))
-                .stroke(Stroke::new(1.0, Color32::from_white_alpha(30)))
+                .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(30)))
                 .inner_margin(Margin::symmetric(6.0, 4.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -183,7 +183,7 @@ pub fn file_icon(name: &str) -> &'static str {
         "exe" | "msi" | "dll" => icons::FILE_CODE,
         "lnk" => icons::LINK_SIMPLE,
         "aep" | "aepx" => icons::FILM_STRIP,
-        "obj" | "stl" | "ply" | "gltf" | "glb" => icons::CUBE,
+        "obj" | "stl" | "ply" | "gltf" | "glb" | "fbx" | "blend" => icons::CUBE,
         "pdf" => icons::FILE_PDF,
         "zip" | "7z" | "rar" | "jar" | "apk" | "cbz" | "cbr" | "war" => icons::FILE_ZIP,
         "doc" | "docx" | "docm" => icons::FILE_DOC,
@@ -203,7 +203,11 @@ pub fn file_icon(name: &str) -> &'static str {
         "md" => icons::FILE_MD,
         "txt" | "log" => icons::FILE_TXT,
         "vue" => icons::FILE_VUE,
-        "json" | "xml" | "toml" | "yaml" | "yml" | "java" | "go" | "cs" | "sh" | "bat" | "ps1" => icons::FILE_CODE,
+        "json" | "xml" | "toml" | "yaml" | "yml" | "java" | "go" | "cs" | "sh" | "bat" | "ps1" | "kt" | "kts" | "swift"
+        | "php" | "rb" | "lua" | "dart" | "scala" | "sbt" | "groovy" | "gradle" | "r" | "m" | "mm" | "pl" | "pm" | "vb"
+        | "vbs" | "fs" | "fsx" | "clj" | "cljs" | "erl" | "hrl" | "ex" | "exs" | "jl" | "hs" | "ml" | "mli" | "lisp"
+        | "el" | "scm" | "rkt" | "zig" | "sol" | "f90" | "f95" | "pas" | "asm" | "s" | "graphql" | "gql" | "proto" | "tf"
+        | "tfvars" | "hcl" | "cmake" | "glsl" | "hlsl" | "wgsl" => icons::FILE_CODE,
         _ => icons::FILE,
     }
 }

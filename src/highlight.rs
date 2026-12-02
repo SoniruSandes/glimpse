@@ -159,6 +159,12 @@ struct Spec {
     props: bool,
     ops: bool,
     hyphen_idents: bool,
+    /// `'` is a character literal, a prime (`foldl'`) or a type variable (`'a`), never a string (Haskell, OCaml, F#, Julia).
+    tick: bool,
+    /// Lisp family: dashes inside names, the first word of a `( ... )` is a function.
+    lisp: bool,
+    /// `:name` is a symbol / atom / keyword (Ruby, Elixir, Clojure, Lisp).
+    symbols: bool,
 }
 
 const BASE: Spec = Spec {
@@ -189,6 +195,9 @@ const BASE: Spec = Spec {
     props: true,
     ops: true,
     hyphen_idents: false,
+    tick: false,
+    lisp: false,
+    symbols: false,
 };
 
 const SLASH: &[&str] = &["//"];
@@ -220,6 +229,25 @@ fn spec(id: &str) -> Option<Spec> {
         },
         "js" => Spec {
             id: "js",
+            line: SLASH,
+            block: C_BLOCK,
+            quotes: &['"', '\'', '`'],
+            dollar: Dollar::Ident,
+            at_attr: true,
+            keywords: &[
+                "async", "class", "const", "constructor", "export", "extends", "from", "function", "get", "import", "let",
+                "new", "set", "static", "var", "as", "delete", "typeof", "instanceof", "in", "of", "void", "with",
+            ],
+            control: &[
+                "await", "break", "case", "catch", "continue", "debugger", "default", "do", "else", "finally", "for", "if",
+                "return", "switch", "throw", "try", "while", "yield",
+            ],
+            constants: &["true", "false", "null", "undefined", "NaN", "Infinity", "this", "super", "arguments"],
+            types: &["Object", "Array", "String", "Number", "Boolean", "Symbol", "BigInt", "Map", "Set", "Promise"],
+            ..BASE
+        },
+        "ts" => Spec {
+            id: "ts",
             line: SLASH,
             block: C_BLOCK,
             quotes: &['"', '\'', '`'],
@@ -259,8 +287,8 @@ fn spec(id: &str) -> Option<Spec> {
             ],
             ..BASE
         },
-        "c" | "cpp" => Spec {
-            id: "c",
+        "cpp" => Spec {
+            id: "cpp",
             line: SLASH,
             doc_line: &["///", "//!"],
             block: C_BLOCK,
@@ -401,6 +429,7 @@ fn spec(id: &str) -> Option<Spec> {
         "ruby" => Spec {
             id: "ruby",
             line: HASH,
+            symbols: true,
             keywords: &[
                 "alias", "class", "def", "end", "module", "include", "extend", "require", "require_relative", "attr_reader",
                 "attr_writer", "attr_accessor", "private", "protected", "public", "super", "undef", "lambda", "proc", "begin",
@@ -535,7 +564,7 @@ fn spec(id: &str) -> Option<Spec> {
             control: &["ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "foreach", "if", "call"],
             ..BASE
         },
-        // Dart, Scala and anything else C-like.
+        // Shader languages (GLSL / HLSL / WGSL) and anything else C-like.
         "clike" => Spec {
             id: "clike",
             line: SLASH,
@@ -553,6 +582,647 @@ fn spec(id: &str) -> Option<Spec> {
             ],
             constants: &["true", "false", "null", "nil"],
             types: &["bool", "int", "double", "num", "String", "void", "dynamic", "Unit", "Int", "Long", "Double", "Boolean"],
+            ..BASE
+        },
+        "c" => Spec {
+            id: "c",
+            line: &["//"],
+            doc_line: &["///", "//!"],
+            block: Some(("/*", "*/")),
+            preproc: true,
+            keywords: &[
+                "auto", "const", "enum", "extern", "inline", "register", "restrict", "sizeof", "static", "struct",
+                "typedef", "union", "volatile", "_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn",
+                "_Static_assert", "_Thread_local", "constexpr", "typeof",
+            ],
+            control: &[
+                "break", "case", "continue", "default", "do", "else", "for", "goto", "if", "return", "switch",
+                "while",
+            ],
+            constants: &[
+                "true", "false", "NULL", "nullptr", "EOF",
+            ],
+            types: &[
+                "bool", "char", "double", "float", "int", "long", "short", "signed", "unsigned", "void", "size_t",
+                "ssize_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
+                "uint64_t", "wchar_t", "ptrdiff_t", "intptr_t", "uintptr_t", "FILE", "_Bool", "_Complex",
+            ],
+            ..BASE
+        },
+        "dart" => Spec {
+            id: "dart",
+            line: &["//"],
+            doc_line: &["///"],
+            block: Some(("/*", "*/")),
+            nested: true,
+            triple: true,
+            at_attr: true,
+            keywords: &[
+                "abstract", "as", "base", "class", "const", "covariant", "deferred", "enum", "export", "extends",
+                "extension", "external", "factory", "final", "get", "hide", "implements", "import", "interface",
+                "is", "late", "library", "mixin", "new", "on", "operator", "part", "required", "sealed", "set",
+                "show", "static", "typedef", "var", "with", "async", "sync", "native", "of",
+            ],
+            control: &[
+                "assert", "await", "break", "case", "catch", "continue", "default", "do", "else", "finally", "for",
+                "if", "in", "rethrow", "return", "switch", "throw", "try", "while", "yield", "when",
+            ],
+            constants: &[
+                "true", "false", "null", "this", "super",
+            ],
+            types: &[
+                "int", "double", "num", "String", "bool", "dynamic", "Object", "List", "Map", "Set", "Future",
+                "Stream", "Iterable", "Function", "Never", "Null", "Type", "Symbol", "void",
+            ],
+            ..BASE
+        },
+        "scala" => Spec {
+            id: "scala",
+            line: &["//"],
+            doc_line: &["///"],
+            block: Some(("/*", "*/")),
+            nested: true,
+            triple: true,
+            at_attr: true,
+            keywords: &[
+                "abstract", "class", "def", "extends", "final", "given", "implicit", "import", "lazy", "macro",
+                "new", "object", "override", "package", "private", "protected", "sealed", "trait", "type", "using",
+                "val", "var", "with", "enum", "extension", "opaque", "inline", "transparent", "open", "infix",
+                "erased", "forSome",
+            ],
+            control: &[
+                "case", "catch", "do", "else", "finally", "for", "if", "match", "return", "throw", "try", "while",
+                "yield", "then",
+            ],
+            constants: &[
+                "true", "false", "null", "this", "super",
+            ],
+            types: &[
+                "Int", "Long", "Double", "Float", "Boolean", "Char", "String", "Unit", "Any", "AnyRef", "AnyVal",
+                "Nothing", "Null", "Byte", "Short", "Option", "List", "Seq", "Map", "Set", "Vector", "Either",
+                "Try", "Future",
+            ],
+            ..BASE
+        },
+        "groovy" => Spec {
+            id: "groovy",
+            line: &["//"],
+            block: Some(("/*", "*/")),
+            triple: true,
+            at_attr: true,
+            keywords: &[
+                "abstract", "as", "class", "def", "enum", "extends", "final", "implements", "import", "instanceof",
+                "interface", "native", "new", "package", "private", "protected", "public", "static", "strictfp",
+                "synchronized", "throws", "trait", "transient", "var", "volatile",
+            ],
+            control: &[
+                "assert", "break", "case", "catch", "continue", "default", "do", "else", "finally", "for", "if",
+                "in", "return", "switch", "throw", "try", "while",
+            ],
+            constants: &[
+                "true", "false", "null", "this", "super", "it",
+            ],
+            types: &[
+                "boolean", "byte", "char", "double", "float", "int", "long", "short", "void", "String", "Object",
+                "List", "Map", "Set", "Closure", "BigDecimal", "BigInteger",
+            ],
+            ..BASE
+        },
+        "r" => Spec {
+            id: "r",
+            line: &["#"],
+            capital_types: false,
+            upper_const: false,
+            keywords: &[
+                "function", "library", "require", "requireNamespace", "source", "local", "setClass", "setMethod",
+                "setGeneric", "setRefClass", "suppressWarnings", "suppressMessages",
+            ],
+            control: &[
+                "if", "else", "for", "while", "repeat", "break", "next", "return", "in", "switch", "tryCatch",
+                "try", "stop", "warning", "stopifnot",
+            ],
+            constants: &[
+                "TRUE", "FALSE", "NULL", "NA", "NA_integer_", "NA_real_", "NA_character_", "NA_complex_", "Inf",
+                "NaN",
+            ],
+            types: &[
+                "numeric", "character", "integer", "logical", "complex", "double", "list", "vector", "matrix",
+                "array", "factor", "raw",
+            ],
+            ..BASE
+        },
+        "matlab" | "m" => Spec {
+            id: "matlab",
+            line: &["%"],
+            block: Some(("%{", "%}")),
+            capital_types: false,
+            upper_const: false,
+            keywords: &[
+                "classdef", "enumeration", "events", "function", "global", "methods", "persistent", "properties",
+                "import",
+            ],
+            control: &[
+                "break", "case", "catch", "continue", "else", "elseif", "end", "for", "if", "otherwise", "parfor",
+                "return", "switch", "try", "while", "spmd",
+            ],
+            constants: &[
+                "true", "false", "pi", "Inf", "inf", "NaN", "nan", "eps", "NaT",
+            ],
+            types: &[
+                "double", "single", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
+                "char", "logical", "cell", "struct", "string", "table",
+            ],
+            ..BASE
+        },
+        "perl" => Spec {
+            id: "perl",
+            line: &["#"],
+            dollar: Dollar::Var,
+            keywords: &[
+                "my", "our", "local", "use", "no", "package", "sub", "require", "state", "print", "say", "printf",
+                "push", "pop", "shift", "unshift", "splice", "keys", "values", "each", "defined", "delete",
+                "exists", "ref", "bless", "wantarray", "chomp", "chop", "lc", "uc", "join", "split", "sprintf",
+                "open", "close", "eval", "BEGIN", "END",
+            ],
+            control: &[
+                "if", "elsif", "else", "unless", "while", "until", "for", "foreach", "do", "last", "next", "redo",
+                "return", "die", "warn", "goto", "given", "when", "default", "and", "or", "not", "xor", "lt", "gt",
+                "le", "ge", "eq", "ne", "cmp",
+            ],
+            constants: &[
+                "undef", "__PACKAGE__", "__FILE__", "__LINE__", "__DATA__", "__END__",
+            ],
+            ..BASE
+        },
+        "objc" => Spec {
+            id: "objc",
+            line: &["//"],
+            doc_line: &["///"],
+            block: Some(("/*", "*/")),
+            at_attr: true,
+            preproc: true,
+            keywords: &[
+                "const", "enum", "extern", "inline", "register", "sizeof", "static", "struct", "typedef", "union",
+                "volatile", "__block", "__weak", "__strong", "__unsafe_unretained", "nonatomic", "atomic",
+                "strong", "weak", "assign", "copy", "retain", "readonly", "readwrite", "getter", "setter",
+                "nullable", "nonnull", "IBOutlet", "IBAction",
+            ],
+            control: &[
+                "break", "case", "continue", "default", "do", "else", "for", "goto", "if", "return", "switch",
+                "while",
+            ],
+            constants: &[
+                "nil", "Nil", "NULL", "YES", "NO", "true", "false", "self", "super",
+            ],
+            types: &[
+                "id", "SEL", "IMP", "BOOL", "instancetype", "void", "char", "int", "long", "short", "float",
+                "double", "signed", "unsigned", "bool", "NSInteger", "NSUInteger", "CGFloat",
+            ],
+            ..BASE
+        },
+        "haskell" => Spec {
+            id: "haskell",
+            line: &["--"],
+            block: Some(("{-", "-}")),
+            nested: true,
+            tick: true,
+            quotes: &['"'],
+            upper_const: false,
+            keywords: &[
+                "module", "import", "qualified", "as", "hiding", "where", "let", "in", "data", "type", "newtype",
+                "class", "instance", "deriving", "infix", "infixl", "infixr", "foreign", "default", "family",
+                "forall", "mdo", "rec", "proc", "pattern",
+            ],
+            control: &[
+                "if", "then", "else", "case", "of", "do",
+            ],
+            constants: &[
+                "True", "False", "Nothing", "Just", "Left", "Right", "otherwise", "undefined", "mempty",
+            ],
+            types: &[
+                "Int", "Integer", "Float", "Double", "Char", "String", "Bool", "Maybe", "Either", "IO", "Word",
+                "Ordering", "Rational", "Show", "Eq", "Ord", "Num", "Functor", "Monad", "Applicative",
+            ],
+            ..BASE
+        },
+        "elixir" => Spec {
+            id: "elixir",
+            line: &["#"],
+            triple: true,
+            at_attr: true,
+            symbols: true,
+            keywords: &[
+                "def", "defp", "defmacro", "defmacrop", "defmodule", "defstruct", "defprotocol", "defimpl",
+                "defdelegate", "defguard", "defexception", "defoverridable", "alias", "import", "require", "use",
+                "quote", "unquote", "unquote_splicing", "fn", "do", "end",
+            ],
+            control: &[
+                "if", "else", "unless", "cond", "case", "when", "for", "with", "try", "rescue", "catch", "after",
+                "raise", "throw", "receive", "and", "or", "not", "in",
+            ],
+            constants: &[
+                "true", "false", "nil", "__MODULE__", "__ENV__", "__DIR__", "__CALLER__",
+            ],
+            types: &[
+                "integer", "float", "binary", "atom", "boolean", "list", "map", "tuple", "pid", "term", "any",
+                "number", "no_return",
+            ],
+            ..BASE
+        },
+        "julia" => Spec {
+            id: "julia",
+            line: &["#"],
+            block: Some(("#=", "=#")),
+            nested: true,
+            triple: true,
+            at_attr: true,
+            tick: true,
+            quotes: &['"', '`'],
+            keywords: &[
+                "abstract", "baremodule", "begin", "const", "do", "end", "export", "function", "global", "import",
+                "let", "local", "macro", "module", "mutable", "primitive", "quote", "struct", "type", "using",
+                "where",
+            ],
+            control: &[
+                "if", "elseif", "else", "for", "while", "break", "continue", "return", "try", "catch", "finally",
+                "in", "isa",
+            ],
+            constants: &[
+                "true", "false", "nothing", "missing", "Inf", "NaN", "Inf32", "NaN32", "undef", "pi",
+            ],
+            types: &[
+                "Int", "Int8", "Int16", "Int32", "Int64", "Int128", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+                "UInt128", "Float16", "Float32", "Float64", "Bool", "Char", "String", "Symbol", "Any", "Nothing",
+                "Number", "Real", "Complex", "Rational", "Vector", "Matrix", "Array", "Dict", "Set", "Tuple",
+                "Union",
+            ],
+            ..BASE
+        },
+        "vb" => Spec {
+            id: "vb",
+            line: &["'"],
+            preproc: true,
+            ignore_case: true,
+            quotes: &['"'],
+            keywords: &[
+                "addhandler", "addressof", "alias", "as", "byref", "byval", "call", "class", "const", "constraint",
+                "custom", "declare", "delegate", "dim", "enum", "erase", "event", "friend", "function", "get",
+                "global", "handles", "implements", "imports", "inherits", "interface", "let", "lib", "module",
+                "mustinherit", "mustoverride", "mybase", "myclass", "namespace", "narrowing", "new",
+                "notinheritable", "notoverridable", "of", "operator", "option", "optional", "overloads",
+                "overridable", "overrides", "paramarray", "partial", "private", "property", "protected", "public",
+                "raiseevent", "readonly", "redim", "removehandler", "set", "shadows", "shared", "static",
+                "structure", "sub", "widening", "withevents", "writeonly", "me", "async",
+            ],
+            control: &[
+                "and", "andalso", "await", "case", "catch", "continue", "do", "each", "else", "elseif", "end",
+                "endif", "exit", "finally", "for", "goto", "if", "in", "is", "isnot", "like", "loop", "mod",
+                "next", "not", "or", "orelse", "resume", "return", "select", "step", "then", "throw", "to", "try",
+                "until", "using", "when", "while", "with", "xor", "yield", "wend",
+            ],
+            constants: &[
+                "true", "false", "nothing",
+            ],
+            types: &[
+                "boolean", "byte", "char", "date", "decimal", "double", "integer", "long", "object", "sbyte",
+                "short", "single", "string", "uinteger", "ulong", "ushort", "variant",
+            ],
+            ..BASE
+        },
+        "fsharp" => Spec {
+            id: "fsharp",
+            line: &["//"],
+            doc_line: &["///"],
+            block: Some(("(*", "*)")),
+            nested: true,
+            triple: true,
+            tick: true,
+            quotes: &['"'],
+            keywords: &[
+                "abstract", "and", "as", "base", "class", "default", "delegate", "exception", "extern", "fixed",
+                "fun", "function", "global", "inherit", "inline", "interface", "internal", "lazy", "let", "member",
+                "module", "mutable", "namespace", "new", "of", "open", "override", "private", "public", "rec",
+                "sig", "static", "struct", "type", "use", "val", "void",
+            ],
+            control: &[
+                "assert", "begin", "do", "done", "downcast", "downto", "elif", "else", "end", "finally", "for",
+                "if", "in", "match", "return", "then", "to", "try", "upcast", "when", "while", "with", "yield",
+                "not",
+            ],
+            constants: &[
+                "true", "false", "null",
+            ],
+            types: &[
+                "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "float",
+                "float32", "double", "decimal", "bool", "char", "string", "unit", "obj", "byte", "sbyte", "bigint",
+                "list", "array", "option", "seq", "ref",
+            ],
+            ..BASE
+        },
+        "clojure" => Spec {
+            id: "clojure",
+            line: &[";"],
+            lisp: true,
+            symbols: true,
+            quotes: &['"'],
+            keywords: &[
+                "def", "defn", "defn-", "defmacro", "defmulti", "defmethod", "defprotocol", "defrecord", "deftype",
+                "defonce", "definterface", "ns", "require", "use", "import", "refer", "let", "letfn", "fn", "loop",
+                "binding", "declare", "in-ns", "var", "quote",
+            ],
+            control: &[
+                "if", "if-not", "if-let", "if-some", "when", "when-not", "when-let", "when-some", "cond", "condp",
+                "case", "do", "try", "catch", "finally", "throw", "recur", "doseq", "dotimes", "for", "while",
+                "and", "or", "not",
+            ],
+            constants: &[
+                "true", "false", "nil",
+            ],
+            ..BASE
+        },
+        "erlang" => Spec {
+            id: "erlang",
+            line: &["%"],
+            capital_types: false,
+            keywords: &[
+                "module", "export", "import", "include", "include_lib", "define", "record", "spec", "type",
+                "opaque", "callback", "behaviour", "behavior", "fun",
+            ],
+            control: &[
+                "after", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor", "case", "catch", "div",
+                "end", "if", "of", "orelse", "receive", "rem", "throw", "try", "when", "and", "or", "not", "xor",
+            ],
+            constants: &[
+                "true", "false", "undefined",
+            ],
+            types: &[
+                "integer", "float", "atom", "binary", "list", "tuple", "pid", "port", "reference", "boolean",
+                "string", "term", "any", "number", "map",
+            ],
+            ..BASE
+        },
+        "zig" => Spec {
+            id: "zig",
+            line: &["//"],
+            doc_line: &["///", "//!"],
+            at_attr: true,
+            keywords: &[
+                "addrspace", "align", "allowzero", "anyframe", "anytype", "asm", "callconv", "comptime", "const",
+                "enum", "error", "export", "extern", "fn", "inline", "linksection", "noalias", "noinline",
+                "nosuspend", "opaque", "packed", "pub", "struct", "test", "threadlocal", "union", "usingnamespace",
+                "var", "volatile",
+            ],
+            control: &[
+                "and", "or", "async", "await", "break", "catch", "continue", "defer", "else", "errdefer", "for",
+                "if", "orelse", "resume", "return", "suspend", "switch", "try", "while",
+            ],
+            constants: &[
+                "true", "false", "null", "undefined", "unreachable",
+            ],
+            types: &[
+                "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f16",
+                "f32", "f64", "f80", "f128", "bool", "void", "noreturn", "type", "anyerror", "comptime_int",
+                "comptime_float", "c_int", "c_uint", "c_long", "c_char", "anyopaque",
+            ],
+            ..BASE
+        },
+        "solidity" => Spec {
+            id: "solidity",
+            line: &["//"],
+            doc_line: &["///"],
+            block: Some(("/*", "*/")),
+            keywords: &[
+                "pragma", "solidity", "import", "contract", "interface", "library", "abstract", "function",
+                "modifier", "event", "error", "struct", "enum", "mapping", "constructor", "fallback", "receive",
+                "public", "private", "internal", "external", "pure", "view", "payable", "virtual", "override",
+                "immutable", "constant", "memory", "storage", "calldata", "indexed", "anonymous", "using", "is",
+                "emit", "returns", "assembly", "unchecked", "type",
+            ],
+            control: &[
+                "if", "else", "for", "while", "do", "break", "continue", "return", "throw", "try", "catch",
+                "revert", "require", "assert",
+            ],
+            constants: &[
+                "true", "false", "this", "super", "msg", "block", "tx", "now", "abi", "wei", "gwei", "ether",
+                "seconds", "minutes", "hours", "days", "weeks",
+            ],
+            types: &[
+                "uint", "int", "uint8", "uint16", "uint32", "uint64", "uint128", "uint256", "int8", "int16",
+                "int32", "int64", "int128", "int256", "address", "bool", "string", "bytes", "bytes1", "bytes4",
+                "bytes8", "bytes16", "bytes32",
+            ],
+            ..BASE
+        },
+        "fortran" => Spec {
+            id: "fortran",
+            line: &["!"],
+            ignore_case: true,
+            capital_types: false,
+            upper_const: false,
+            keywords: &[
+                "program", "module", "subroutine", "function", "use", "implicit", "none", "contains", "interface",
+                "end", "type", "parameter", "dimension", "allocatable", "intent", "in", "out", "inout", "pointer",
+                "target", "save", "public", "private", "only", "call", "external", "intrinsic", "data", "common",
+                "block", "equivalence", "include", "procedure", "class", "abstract", "extends", "result",
+                "recursive", "pure", "elemental", "import", "associate",
+            ],
+            control: &[
+                "if", "then", "else", "elseif", "endif", "do", "enddo", "while", "select", "case", "default",
+                "where", "elsewhere", "forall", "exit", "cycle", "return", "stop", "goto", "continue", "allocate",
+                "deallocate",
+            ],
+            constants: &[
+                "true", "false",
+            ],
+            types: &[
+                "integer", "real", "double", "precision", "complex", "logical", "character", "kind", "len",
+            ],
+            ..BASE
+        },
+        "pascal" => Spec {
+            id: "pascal",
+            line: &["//"],
+            block: Some(("{", "}")),
+            ignore_case: true,
+            quotes: &['\''],
+            upper_const: false,
+            keywords: &[
+                "program", "unit", "uses", "interface", "implementation", "type", "var", "const", "procedure",
+                "function", "begin", "end", "class", "record", "private", "public", "protected", "published",
+                "constructor", "destructor", "override", "virtual", "inherited", "property", "forward", "array",
+                "of", "packed", "set", "object", "label", "overload", "abstract",
+            ],
+            control: &[
+                "if", "then", "else", "for", "to", "downto", "do", "while", "repeat", "until", "case", "try",
+                "except", "finally", "raise", "with", "exit", "break", "continue", "goto", "and", "or", "not",
+                "xor", "div", "mod", "shl", "shr", "in", "is", "as",
+            ],
+            constants: &[
+                "true", "false", "nil",
+            ],
+            types: &[
+                "integer", "string", "boolean", "char", "real", "double", "byte", "word", "longint", "cardinal",
+                "int64", "extended", "single", "pointer", "shortint", "smallint", "longword",
+            ],
+            ..BASE
+        },
+        "asm" => Spec {
+            id: "asm",
+            line: &[";"],
+            ignore_case: true,
+            capital_types: false,
+            upper_const: false,
+            keywords: &[
+                "mov", "lea", "push", "pop", "add", "sub", "mul", "imul", "div", "idiv", "inc", "dec", "and", "or",
+                "xor", "not", "neg", "shl", "shr", "sar", "sal", "rol", "ror", "cmp", "test", "nop", "int",
+                "syscall", "sysenter", "leave", "enter", "xchg", "cdq", "cqo", "cwd", "movzx", "movsx", "movsxd",
+                "cmove", "cmovne", "cmovg", "cmovl", "section", "segment", "global", "extern", "db", "dw", "dd",
+                "dq", "dt", "resb", "resw", "resd", "resq", "equ", "times", "align", "bits", "org", "default",
+                "rel", "use16", "use32", "use64", "byte", "word", "dword", "qword", "ptr", "offset", "macro",
+                "endm",
+            ],
+            control: &[
+                "jmp", "je", "jne", "jz", "jnz", "jg", "jge", "jl", "jle", "ja", "jae", "jb", "jbe", "js", "jns",
+                "jo", "jno", "jc", "jnc", "call", "ret", "iret", "loop", "loope", "loopne", "rep", "repe", "repne",
+                "hlt",
+            ],
+            types: &[
+                "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip", "eax", "ebx", "ecx", "edx", "esi",
+                "edi", "ebp", "esp", "ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "al", "bl", "cl", "dl", "ah",
+                "bh", "ch", "dh", "cs", "ds", "es", "fs", "gs", "ss", "r8", "r9", "r10", "r11", "r12", "r13",
+                "r14", "r15", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d", "xmm0", "xmm1", "xmm2",
+                "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13",
+                "xmm14", "xmm15",
+            ],
+            ..BASE
+        },
+        "ocaml" => Spec {
+            id: "ocaml",
+            block: Some(("(*", "*)")),
+            nested: true,
+            tick: true,
+            quotes: &['"'],
+            keywords: &[
+                "and", "as", "assert", "class", "constraint", "external", "functor", "include", "inherit",
+                "initializer", "lazy", "let", "method", "module", "mutable", "new", "nonrec", "object", "of",
+                "open", "private", "rec", "sig", "struct", "type", "val", "virtual",
+            ],
+            control: &[
+                "begin", "do", "done", "downto", "else", "end", "for", "function", "fun", "if", "in", "match",
+                "then", "to", "try", "when", "while", "with", "raise",
+            ],
+            constants: &[
+                "true", "false",
+            ],
+            types: &[
+                "int", "float", "string", "bool", "char", "unit", "list", "array", "option", "ref", "bytes", "exn",
+                "int32", "int64", "nativeint",
+            ],
+            ..BASE
+        },
+        "lisp" => Spec {
+            id: "lisp",
+            line: &[";"],
+            block: Some(("#|", "|#")),
+            nested: true,
+            lisp: true,
+            symbols: true,
+            quotes: &['"'],
+            keywords: &[
+                "defun", "defmacro", "defvar", "defparameter", "defconstant", "defstruct", "defclass",
+                "defgeneric", "defmethod", "defpackage", "in-package", "define", "define-syntax",
+                "define-record-type", "define-values", "lambda", "let", "let*", "letrec", "labels", "flet",
+                "macrolet", "setq", "setf", "set!", "quote", "quasiquote", "unquote", "progn", "prog1", "declare",
+                "declaim", "eval-when", "require", "provide", "module", "import", "export", "use-package",
+                "function", "the",
+            ],
+            control: &[
+                "if", "cond", "when", "unless", "case", "ecase", "typecase", "do", "dolist", "dotimes", "return",
+                "return-from", "go", "catch", "throw", "handler-case", "unwind-protect", "ignore-errors", "error",
+                "warn", "and", "or", "not", "begin", "else",
+            ],
+            constants: &[
+                "t", "nil", "pi",
+            ],
+            ..BASE
+        },
+        "graphql" => Spec {
+            id: "graphql",
+            line: &["#"],
+            triple: true,
+            at_attr: true,
+            quotes: &['"'],
+            dollar: Dollar::Var,
+            keywords: &[
+                "query", "mutation", "subscription", "fragment", "type", "interface", "union", "enum", "input",
+                "scalar", "extend", "schema", "directive", "implements", "repeatable", "on",
+            ],
+            constants: &[
+                "true", "false", "null",
+            ],
+            types: &[
+                "Int", "Float", "String", "Boolean", "ID",
+            ],
+            ..BASE
+        },
+        "proto" => Spec {
+            id: "proto",
+            line: &["//"],
+            block: Some(("/*", "*/")),
+            keywords: &[
+                "syntax", "package", "import", "option", "message", "service", "rpc", "returns", "enum", "extend",
+                "extensions", "reserved", "oneof", "map", "optional", "required", "repeated", "stream", "public",
+                "weak", "to", "max", "edition", "group",
+            ],
+            constants: &[
+                "true", "false", "inf", "nan",
+            ],
+            types: &[
+                "double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64",
+                "sfixed32", "sfixed64", "bool", "string", "bytes",
+            ],
+            ..BASE
+        },
+        "hcl" => Spec {
+            id: "hcl",
+            line: &["#", "//"],
+            block: Some(("/*", "*/")),
+            quotes: &['"'],
+            keywords: &[
+                "resource", "data", "variable", "output", "locals", "module", "provider", "terraform",
+                "provisioner", "backend", "required_providers", "required_version", "moved", "import", "check",
+                "lifecycle", "dynamic", "content", "connection",
+            ],
+            control: &[
+                "for", "in", "if",
+            ],
+            constants: &[
+                "true", "false", "null", "var", "local", "each", "self", "path",
+            ],
+            types: &[
+                "string", "number", "bool", "list", "map", "set", "object", "tuple", "any",
+            ],
+            ..BASE
+        },
+        "cmake" => Spec {
+            id: "cmake",
+            line: &["#"],
+            block: Some(("#[[", "]]")),
+            ignore_case: true,
+            quotes: &['"'],
+            dollar: Dollar::Var,
+            capital_types: false,
+            props: false,
+            keywords: &[
+                "function", "macro", "endfunction", "endmacro", "block", "endblock",
+            ],
+            control: &[
+                "if", "elseif", "else", "endif", "foreach", "endforeach", "while", "endwhile", "return", "break",
+                "continue",
+            ],
+            constants: &[
+                "on", "off", "true", "false", "yes", "no", "notfound",
+            ],
             ..BASE
         },
         "json" => Spec {
@@ -580,26 +1250,56 @@ fn spec(id: &str) -> Option<Spec> {
 /// A language name (as written after ``` in Markdown, or a file extension) -> our language id.
 pub fn canonical(name: &str) -> Option<&'static str> {
     Some(match name.to_ascii_lowercase().as_str() {
-        "rust" | "rs" => "rust",
-        "js" | "jsx" | "javascript" | "ts" | "tsx" | "typescript" | "mjs" | "cjs" | "mts" | "cts" | "node" => "js",
+        // ---- general purpose ----
+        "js" | "jsx" | "javascript" | "mjs" | "cjs" | "node" | "es6" => "js",
+        "ts" | "tsx" | "typescript" | "mts" | "cts" => "ts",
         "py" | "python" | "python3" | "pyw" | "pyi" => "python",
-        "c" | "h" => "c",
-        "cpp" | "c++" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ino" | "cu" | "cuh" => "cpp",
-        "cs" | "csharp" | "c#" => "csharp",
         "java" => "java",
-        "kt" | "kts" | "kotlin" => "kotlin",
+        "cs" | "csharp" | "c#" => "csharp",
+        "c" | "h" => "c",
+        "cpp" | "c++" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ino" | "cu" | "cuh" | "inl" | "ipp" | "tpp" | "ixx" | "cppm" => "cpp",
         "go" | "golang" => "go",
+        "rs" | "rust" => "rust",
+        "php" | "phtml" | "php5" | "php7" => "php",
         "swift" => "swift",
-        "php" | "phtml" => "php",
-        "rb" | "ruby" | "rake" | "gemspec" => "ruby",
+        "kt" | "kts" | "kotlin" => "kotlin",
+        "rb" | "ruby" | "rake" | "gemspec" | "podspec" | "rbw" | "ru" => "ruby",
+        "dart" => "dart",
+        "scala" | "sc" | "sbt" | "scala3" => "scala",
+        "r" | "rscript" => "r",
+        "m" => "m", // MATLAB or Objective-C: decided from the text (see `tokens`)
+        "matlab" | "octave" => "matlab",
+        "pl" | "pm" | "perl" | "pod" => "perl",
         "lua" => "lua",
+        "objc" | "objective-c" | "objectivec" | "mm" | "objcpp" => "objc",
+        "hs" | "lhs" | "hsc" | "haskell" => "haskell",
+        "ex" | "exs" | "elixir" => "elixir",
+        "jl" | "julia" => "julia",
+        "groovy" | "gradle" | "gvy" | "gy" | "jenkinsfile" => "groovy",
+        "vb" | "vbs" | "vba" | "bas" | "frm" | "vbnet" | "visualbasic" => "vb",
+        "fs" | "fsx" | "fsi" | "fsharp" | "f#" => "fsharp",
+        "clj" | "cljs" | "cljc" | "edn" | "clojure" => "clojure",
+        "erl" | "hrl" | "escript" | "erlang" => "erlang",
+        "zig" | "zon" => "zig",
+        "sol" | "solidity" => "solidity",
+        "f" | "f90" | "f95" | "f03" | "f08" | "for" | "ftn" | "fortran" => "fortran",
+        "pas" | "pp" | "dpr" | "lpr" | "pascal" | "delphi" => "pascal",
+        "asm" | "s" | "nasm" | "masm" | "gas" | "inc" | "x86" | "assembly" => "asm",
+        "ml" | "mli" | "ocaml" => "ocaml",
+        "lisp" | "lsp" | "cl" | "el" | "scm" | "ss" | "rkt" | "sld" | "asd" | "scheme" | "racket" | "elisp" | "commonlisp" => "lisp",
+        // ---- query / shell / build ----
+        "sql" | "mysql" | "pgsql" | "postgres" | "postgresql" | "sqlite" | "plsql" => "sql",
         "sh" | "bash" | "zsh" | "shell" | "console" | "fish" | "ksh" | "command" | "env" | "profile" | "bashrc" | "zshrc" => "shell",
         "ps1" | "psm1" | "psd1" | "powershell" | "pwsh" => "powershell",
         "bat" | "cmd" | "batch" => "batch",
-        "sql" | "mysql" | "pgsql" | "postgres" | "postgresql" | "sqlite" | "plsql" => "sql",
         "dockerfile" | "docker" | "containerfile" => "docker",
         "makefile" | "make" | "mk" | "mak" | "gnumakefile" => "make",
-        "dart" | "scala" | "sc" | "groovy" | "gradle" | "zig" | "sol" | "proto" | "glsl" | "hlsl" | "wgsl" => "clike",
+        "cmake" | "cmakelists" => "cmake",
+        "tf" | "tfvars" | "hcl" | "terraform" | "nomad" => "hcl",
+        "graphql" | "gql" | "graphqls" => "graphql",
+        "proto" | "protobuf" | "proto3" => "proto",
+        "glsl" | "vert" | "frag" | "geom" | "comp" | "tesc" | "tese" | "hlsl" | "fx" | "wgsl" | "shader" | "cginc" => "clike",
+        // ---- data / markup / docs ----
         "json" | "jsonc" | "json5" | "geojson" | "webmanifest" | "jsonl" | "ndjson" | "ipynb" => "json",
         "yaml" | "yml" => "yaml",
         "toml" => "toml",
@@ -623,6 +1323,9 @@ pub fn language_for_path(path: &Path) -> Option<&'static str> {
         "makefile" | "gnumakefile" => return Some("make"),
         ".gitignore" | ".gitattributes" | ".dockerignore" | ".npmignore" => return Some("shell"),
         ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".env" => return Some("shell"),
+        "cmakelists.txt" => return Some("cmake"),
+        "jenkinsfile" => return Some("groovy"),
+        "rakefile" | "gemfile" | "podfile" | "vagrantfile" | "brewfile" | "fastfile" | "guardfile" => return Some("ruby"),
         _ => {}
     }
     if name.starts_with("dockerfile.") {
@@ -637,7 +1340,13 @@ pub fn language_for_path(path: &Path) -> Option<&'static str> {
 
 /// Classified ranges of `text` (sorted, not overlapping). Unclassified text is plain.
 pub fn tokens(lang: &str, text: &str) -> Option<Vec<Tok>> {
-    let spec = spec(canonical(lang).unwrap_or(lang))?;
+    let mut id = canonical(lang).unwrap_or(lang);
+    if id == "m" {
+        // ".m" is both MATLAB and Objective-C: Objective-C has #import / @interface / @implementation.
+        let objc = text.contains("#import") || text.contains("@interface") || text.contains("@implementation") || text.contains("#include");
+        id = if objc { "objc" } else { "matlab" };
+    }
+    let spec = spec(id)?;
     let mut out = Vec::new();
     run(&spec, text, 0, &mut out, 0);
     Some(out)
@@ -710,6 +1419,28 @@ fn number_len(rest: &str) -> usize {
         i += 1;
     }
     i
+}
+
+/// Bytes of a character literal (`'x'`, `'\\n'`, `'\\''`) at the start of `rest`, or 0 when it isn't one
+/// (`'a` in OCaml / F# is a type variable, `'` after a name is a prime).
+fn char_literal_len(rest: &str) -> usize {
+    let mut chars = rest.char_indices();
+    chars.next(); // the opening quote
+    match chars.next() {
+        Some((_, '\\')) => match rest[2..].find('\'') {
+            Some(e) if e < 12 && !rest[2..2 + e].contains('\n') => 2 + e + 1,
+            _ => 0,
+        },
+        Some((j, ch)) if ch != '\'' && ch != '\n' => {
+            let end = j + ch.len_utf8();
+            if rest[end..].starts_with('\'') {
+                end + 1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// Bytes of the quoted string at the start of `rest` (both quotes included).
@@ -972,6 +1703,41 @@ fn code(spec: &Spec, text: &str, base: usize, out: &mut Vec<Tok>) {
                 continue;
             }
         }
+        // A single quote that is not a string: character literal, prime (foldl') or type variable ('a).
+        if spec.tick && c == '\'' {
+            let after_name = text[..i]
+                .chars()
+                .next_back()
+                .map_or(false, |p| is_ident_char(p) || matches!(p, ')' | ']' | '}' | '\''));
+            let lit = char_literal_len(rest);
+            if !after_name && lit > 0 {
+                string_tokens(&rest[..lit], at, out, true);
+                i += lit;
+                last_sig = 'a';
+                continue;
+            }
+            if !after_name && rest[1..].chars().next().map_or(false, is_ident_start) {
+                let len = 1 + ident_len(&rest[1..]);
+                emit(out, at, at + len, Class::Label);
+                i += len;
+                last_sig = 'a';
+                continue;
+            }
+            emit(out, at, at + 1, Class::Operator);
+            i += 1;
+            last_sig = '\'';
+            continue;
+        }
+        // MATLAB: `A'` is a transpose, not the start of a string.
+        if spec.id == "matlab"
+            && c == '\''
+            && text[..i].chars().next_back().map_or(false, |p| is_ident_char(p) || matches!(p, ')' | ']' | '}' | '.'))
+        {
+            emit(out, at, at + 1, Class::Operator);
+            i += 1;
+            last_sig = '\'';
+            continue;
+        }
         // Strings.
         if spec.quotes.contains(&c) {
             // Rust lifetimes ('a, 'static) are not strings.
@@ -1058,6 +1824,18 @@ fn code(spec: &Spec, text: &str, base: usize, out: &mut Vec<Tok>) {
                 continue;
             }
         }
+        // Symbols / atoms / keywords: :name
+        if spec.symbols
+            && c == ':'
+            && rest[1..].chars().next().map_or(false, is_ident_start)
+            && !text[..i].ends_with(|p: char| is_ident_char(p) || p == ':')
+        {
+            let len = 1 + if spec.lisp { dashed_len(&rest[1..]) } else { ident_len(&rest[1..]) };
+            emit(out, at, at + len, Class::Constant);
+            i += len;
+            last_sig = 'a';
+            continue;
+        }
         // Numbers.
         if c.is_ascii_digit() {
             let len = number_len(rest);
@@ -1072,6 +1850,14 @@ fn code(spec: &Spec, text: &str, base: usize, out: &mut Vec<Tok>) {
             if spec.hyphen_idents {
                 // PowerShell cmdlets: Get-ChildItem
                 while rest[len..].starts_with('-') && rest[len + 1..].chars().next().map_or(false, |ch| ch.is_ascii_alphabetic()) {
+                    len += 1 + ident_len(&rest[len + 1..]);
+                }
+            }
+            if spec.lisp {
+                // my-function-name
+                while rest[len..].starts_with('-')
+                    && rest[len + 1..].chars().next().map_or(false, |ch| is_ident_start(ch) || ch.is_ascii_digit())
+                {
                     len += 1 + ident_len(&rest[len + 1..]);
                 }
             }
@@ -1092,11 +1878,16 @@ fn code(spec: &Spec, text: &str, base: usize, out: &mut Vec<Tok>) {
             };
             let mut total = len;
             if class == Class::Plain {
-                if matches!(prev_word.as_str(), "fn" | "def" | "function" | "func" | "fun" | "sub" | "proc") {
+                if matches!(
+                    prev_word.as_str(),
+                    "fn" | "def" | "function" | "func" | "fun" | "sub" | "proc" | "defn" | "defp" | "defmacro" | "defun" | "defmethod"
+                        | "procedure" | "subroutine"
+                ) {
                     class = Class::Function;
                 } else if matches!(
                     prev_word.as_str(),
                     "class" | "struct" | "enum" | "trait" | "interface" | "type" | "impl" | "namespace" | "record" | "object" | "union" | "protocol" | "extension" | "mod" | "module"
+                        | "defmodule" | "defprotocol" | "defrecord" | "defclass" | "contract" | "program"
                 ) {
                     class = Class::Type;
                 } else if spec.bang_macro && rest[len..].starts_with('!') && rest[len + 1..].starts_with(['(', '[', '{']) {
@@ -1105,6 +1896,8 @@ fn code(spec: &Spec, text: &str, base: usize, out: &mut Vec<Tok>) {
                 } else if spec.shell && cmd_pos {
                     class = Class::Function;
                 } else if after.starts_with('(') && !spec.shell {
+                    class = Class::Function;
+                } else if spec.lisp && last_sig == '(' {
                     class = Class::Function;
                 } else if spec.hyphen_idents && word.contains('-') {
                     class = Class::Function;
@@ -1118,7 +1911,7 @@ fn code(spec: &Spec, text: &str, base: usize, out: &mut Vec<Tok>) {
             }
             emit(out, at, at + total, class);
             cmd_pos = false;
-            prev_word = word.to_string();
+            prev_word = if spec.ignore_case { word.to_ascii_lowercase() } else { word.to_string() };
             i += total;
             last_sig = 'a';
             continue;
@@ -1975,6 +2768,150 @@ mod tests {
         assert!(has(&t, "name", Class::Property));
         assert!(has(&t, "3", Class::Number));
     }
+
+    fn count(v: &[(String, Class)], c: Class) -> usize {
+        v.iter().filter(|(_, k)| *k == c).count()
+    }
+
+    /// The 50 supported languages: every one has an extension mapping and a spec.
+    #[test]
+    fn fifty_languages_are_known() {
+        let table = [
+            ("js", "js"), ("ts", "ts"), ("py", "python"), ("java", "java"), ("cs", "csharp"), ("c", "c"), ("cpp", "cpp"),
+            ("go", "go"), ("rs", "rust"), ("php", "php"), ("swift", "swift"), ("kt", "kotlin"), ("rb", "ruby"),
+            ("dart", "dart"), ("scala", "scala"), ("r", "r"), ("m", "m"), ("pl", "perl"), ("lua", "lua"), ("mm", "objc"),
+            ("hs", "haskell"), ("ex", "elixir"), ("jl", "julia"), ("groovy", "groovy"), ("vb", "vb"), ("fs", "fsharp"),
+            ("clj", "clojure"), ("erl", "erlang"), ("zig", "zig"), ("sol", "solidity"), ("f90", "fortran"),
+            ("pas", "pascal"), ("asm", "asm"), ("ml", "ocaml"), ("lisp", "lisp"), ("sql", "sql"), ("sh", "shell"),
+            ("ps1", "powershell"), ("bat", "batch"), ("graphql", "graphql"), ("proto", "proto"), ("tf", "hcl"),
+            ("dockerfile", "docker"), ("makefile", "make"), ("cmake", "cmake"), ("html", "markup"), ("css", "css"),
+            ("scss", "scss"), ("json", "json"), ("yaml", "yaml"),
+        ];
+        assert_eq!(table.len(), 50);
+        for (ext, id) in table {
+            assert_eq!(canonical(ext), Some(id), "extension {ext}");
+            assert!(spec(id).is_some(), "spec {id}");
+        }
+    }
+
+    #[test]
+    fn c_and_cpp_and_js_and_ts_differ() {
+        assert!(has(&classes("cpp", "class A {};"), "class", Class::Keyword));
+        assert!(!has(&classes("c", "class A {};"), "class", Class::Keyword));
+        assert!(has(&classes("ts", "interface A {}"), "interface", Class::Keyword));
+        assert!(!has(&classes("js", "interface A {}"), "interface", Class::Keyword));
+    }
+
+    #[test]
+    fn ml_family_quotes() {
+        let h = classes("haskell", "main :: IO ()\nmain = print (foldl' (+) 0 [1,2,3]) -- sum\nc = 'a'\n");
+        assert!(has(&h, "IO", Class::BuiltinType));
+        assert!(has(&h, "-- sum", Class::Comment));
+        assert!(has(&h, "'a'", Class::String));
+        assert_eq!(count(&h, Class::String), 1); // foldl' is a name, not a string
+        let o = classes("ocaml", "let f x = 'a' :: [] (* c *)\ntype 'a t = A of 'a\n");
+        assert!(has(&o, "let", Class::Keyword));
+        assert!(has(&o, "'a'", Class::String));
+        assert!(has(&o, "'a", Class::Label));
+        assert!(has(&o, "(* c *)", Class::Comment));
+        let f = classes("fsharp", "let x = 1 // c\ntype 'a T = int list\n");
+        assert!(has(&f, "let", Class::Keyword));
+        assert!(has(&f, "// c", Class::Comment));
+        assert!(has(&f, "'a", Class::Label));
+        assert!(has(&f, "int", Class::BuiltinType));
+        let j = classes("julia", "function f(x)\n  y = x'\n  c = 'a'\nend\n");
+        assert!(has(&j, "function", Class::Keyword));
+        assert_eq!(count(&j, Class::String), 1); // x' is a transpose
+    }
+
+    #[test]
+    fn matlab_and_objc_share_dot_m() {
+        let m = classes("m", "A = B';\nx = 'hi'; % c\n");
+        assert!(has(&m, "'hi'", Class::String));
+        assert_eq!(count(&m, Class::String), 1);
+        assert!(has(&m, "% c", Class::Comment));
+        let o = classes("m", "#import <Foundation/Foundation.h>\n@interface Foo : NSObject\n@end\n");
+        assert!(has(&o, "#import", Class::Macro));
+        assert!(has(&o, "@interface", Class::Attribute));
+    }
+
+    #[test]
+    fn lisp_elixir_erlang() {
+        let c = classes("clojure", "(defn add-two [x] (+ x 2)) ; c\n(println :ok)\n");
+        assert!(has(&c, "defn", Class::Keyword));
+        assert!(has(&c, "add-two", Class::Function));
+        assert!(has(&c, "println", Class::Function));
+        assert!(has(&c, ":ok", Class::Constant));
+        assert!(has(&c, "; c", Class::Comment));
+        let e = classes("elixir", "defmodule Foo do\n  @doc \"x\"\n  def bar(a), do: :ok\nend\n");
+        assert!(has(&e, "defmodule", Class::Keyword));
+        assert!(has(&e, "Foo", Class::Type));
+        assert!(has(&e, "@doc", Class::Attribute));
+        assert!(has(&e, "bar", Class::Function));
+        assert!(has(&e, ":ok", Class::Constant));
+        let l = classes("erlang", "-module(foo).\nstart() -> case X of 1 -> ok end. % c\n");
+        assert!(has(&l, "module", Class::Keyword));
+        assert!(has(&l, "start", Class::Function));
+        assert!(has(&l, "case", Class::Control));
+        assert!(has(&l, "% c", Class::Comment));
+    }
+
+    #[test]
+    fn more_languages() {
+        let d = classes("dart", "@override\nString name = 'x'; // c\nFuture<void> f() async { await g(); }\n");
+        assert!(has(&d, "@override", Class::Attribute));
+        assert!(has(&d, "String", Class::BuiltinType));
+        assert!(has(&d, "async", Class::Keyword));
+        assert!(has(&d, "await", Class::Control));
+        let f = classes("fortran", "PROGRAM hello\n  INTEGER :: n ! c\n  IF (n > 1) THEN\nEND PROGRAM\n");
+        assert!(has(&f, "PROGRAM", Class::Keyword));
+        assert!(has(&f, "INTEGER", Class::BuiltinType));
+        assert!(has(&f, "IF", Class::Control));
+        assert!(has(&f, "! c", Class::Comment));
+        let s = classes("solidity", "contract A { uint256 public x; function f() external pure { require(x > 0); } }");
+        assert!(has(&s, "contract", Class::Keyword));
+        assert!(has(&s, "uint256", Class::BuiltinType));
+        assert!(has(&s, "require", Class::Control));
+        let a = classes("asm", "section .text\nglobal _start\n_start:\n  mov rax, 60 ; c\n  jmp _start\n");
+        assert!(has(&a, "section", Class::Keyword));
+        assert!(has(&a, "mov", Class::Keyword));
+        assert!(has(&a, "rax", Class::BuiltinType));
+        assert!(has(&a, "jmp", Class::Control));
+        assert!(has(&a, "60", Class::Number));
+        assert!(has(&a, "; c", Class::Comment));
+        let r = classes("r", "x <- function(a) { if (a) NULL else TRUE } # c");
+        assert!(has(&r, "function", Class::Keyword));
+        assert!(has(&r, "if", Class::Control));
+        assert!(has(&r, "NULL", Class::Constant));
+        assert!(has(&r, "# c", Class::Comment));
+        let p = classes("perl", "my $x = shift; # c\nprint \"hi\\n\" if $x;\n");
+        assert!(has(&p, "my", Class::Keyword));
+        assert!(has(&p, "$x", Class::Variable));
+        assert!(has(&p, "if", Class::Control));
+        assert!(has(&p, "# c", Class::Comment));
+        let t = classes("hcl", "resource \"aws_s3_bucket\" \"b\" {\n  bucket = var.name # c\n}\n");
+        assert!(has(&t, "resource", Class::Keyword));
+        assert!(has(&t, "\"aws_s3_bucket\"", Class::String));
+        assert!(has(&t, "var", Class::Constant));
+        assert!(has(&t, "name", Class::Property));
+        let v = classes("vb", "Sub Main()\n  Dim x As Integer ' c\nEnd Sub\n");
+        assert!(has(&v, "Sub", Class::Keyword));
+        assert!(has(&v, "Main", Class::Function));
+        assert!(has(&v, "Integer", Class::BuiltinType));
+        assert!(has(&v, "End", Class::Control));
+        assert!(has(&v, "' c", Class::Comment));
+        let k = classes("cmake", "cmake_minimum_required(VERSION 3.10)\nif(WIN32)\n  set(X ${Y})\nendif() # c\n");
+        assert!(has(&k, "cmake_minimum_required", Class::Function));
+        assert!(has(&k, "if", Class::Control));
+        assert!(has(&k, "endif", Class::Control));
+        assert!(has(&k, "${Y}", Class::Variable));
+        assert!(has(&k, "# c", Class::Comment));
+        let pa = classes("pascal", "program P;\nbegin\n  WriteLn('hi'); { c }\nend.\n");
+        assert!(has(&pa, "program", Class::Keyword));
+        assert!(has(&pa, "begin", Class::Keyword));
+        assert!(has(&pa, "'hi'", Class::String));
+        assert!(has(&pa, "{ c }", Class::Comment));
+    }
 }
 
 #[cfg(test)]
@@ -1984,9 +2921,11 @@ mod stress {
     #[test]
     fn never_panics_and_stays_sorted() {
         let langs = [
-            "rust", "js", "python", "c", "cpp", "csharp", "java", "kotlin", "go", "swift", "php", "ruby", "lua", "shell",
-            "powershell", "batch", "sql", "docker", "make", "clike", "json", "yaml", "toml", "ini", "css", "scss", "markup",
-            "diff", "markdown",
+            "rust", "js", "ts", "python", "c", "cpp", "csharp", "java", "kotlin", "go", "swift", "php", "ruby", "lua",
+            "shell", "powershell", "batch", "sql", "docker", "make", "clike", "json", "yaml", "toml", "ini", "css",
+            "scss", "markup", "diff", "markdown", "dart", "scala", "groovy", "r", "matlab", "perl", "objc", "haskell",
+            "elixir", "julia", "vb", "fsharp", "clojure", "erlang", "zig", "solidity", "fortran", "pascal", "asm",
+            "ocaml", "lisp", "graphql", "proto", "hcl", "cmake",
         ];
         let mut corpus: Vec<String> = vec![
             "é😀\"unterminated\n'x\n/* open\n<!-- open\n<a href=\"x\n```rust\nfn\n#[attr\n r#\"raw\n${x\n\\u{1F600}\\x\n".into(),

@@ -69,4 +69,6 @@ pub const CHECK: &str = "\u{e182}";
 pub const LIST_BULLETS: &str = "\u{e2f2}";
 pub const CARET_UP: &str = "\u{e13c}";
 pub const CARET_DOWN: &str = "\u{e136}";
+/// A square with an arrow pointing in: the mini player button.
+pub const ARROW_SQUARE_IN: &str = "\u{e5dc}";
 pub const CUBE: &str = "\u{e1da}";

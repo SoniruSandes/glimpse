@@ -10,7 +10,7 @@ use std::{
 use eframe::egui;
 use pdfium_render::prelude::*;
 
-use super::{PdfError, PdfLoaded, PdfMsg};
+use super::{apply_request, PdfError, PdfHit, PdfLoaded, PdfMsg, PdfReq, SearchJob, MAX_PDF_HITS};
 
 const RENDER_WIDTH: i32 = 1400;
 const SIZE_CHUNK: u32 = 40;
@@ -36,6 +36,43 @@ fn aspect(pages: &PdfPages, index: u32) -> Option<f32> {
     (w > 0.0).then(|| h / w)
 }
 
+/// Search the next few pages of `job`. Pdfium gives the exact rectangles of every match.
+fn search_pages(pages: &PdfPages, job: &mut SearchJob, count: u32) -> Vec<PdfHit> {
+    let end = (job.next + 8).min(count);
+    let mut hits = Vec::new();
+    for index in job.next..end {
+        let Ok(page) = pages.get(index as u16) else { continue };
+        let (w, h) = (page.width().value, page.height().value);
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        let Ok(text) = page.text() else { continue };
+        let options = PdfSearchOptions::new().match_case(job.case);
+        let mut search = text.search(&job.query, &options);
+        while let Some(segments) = search.find_next() {
+            let mut rects = Vec::new();
+            for segment in segments.iter() {
+                let b = segment.bounds();
+                // PDF coordinates start at the bottom left; the UI's start at the top left.
+                rects.push([
+                    b.left().value / w,
+                    1.0 - b.top().value / h,
+                    b.right().value / w,
+                    1.0 - b.bottom().value / h,
+                ]);
+            }
+            hits.push(PdfHit { page: index, rects });
+            job.found += 1;
+            if job.found >= MAX_PDF_HITS {
+                job.next = count;
+                return hits;
+            }
+        }
+    }
+    job.next = end;
+    hits
+}
+
 fn render(pages: &PdfPages, index: u32) -> Result<egui::ColorImage, String> {
     let page = pages.get(index as u16).map_err(|e| e.to_string())?;
     let config = PdfRenderConfig::new()
@@ -53,7 +90,7 @@ fn render(pages: &PdfPages, index: u32) -> Result<egui::ColorImage, String> {
 }
 
 pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<PdfLoaded, PdfError> {
-    let (req_tx, req_rx) = mpsc::channel::<Vec<u32>>();
+    let (req_tx, req_rx) = mpsc::channel::<PdfReq>();
     let (resp_tx, resp_rx) = mpsc::channel::<PdfMsg>();
     let (init_tx, init_rx) = mpsc::channel::<Result<(u32, f32), PdfError>>();
     let path = path.to_path_buf();
@@ -85,18 +122,19 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
         let _ = init_tx.send(Ok((count, first_aspect)));
 
         let mut queue: Vec<u32> = Vec::new();
+        let mut search: Option<SearchJob> = None;
         let mut next_size = 1u32;
         loop {
-            let idle_work = next_size < count;
+            let idle_work = next_size < count || search.is_some();
             if queue.is_empty() && !idle_work {
                 match req_rx.recv() {
-                    Ok(list) => queue = list,
+                    Ok(req) => apply_request(req, &mut queue, &mut search),
                     Err(_) => return,
                 }
             }
             loop {
                 match req_rx.try_recv() {
-                    Ok(list) => queue = list, // newest request wins
+                    Ok(req) => apply_request(req, &mut queue, &mut search), // newest request wins
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return,
                 }
@@ -110,6 +148,17 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
                     }
                     ctx.request_repaint();
                 }
+            } else if let Some(job) = search.as_mut() {
+                // Rendering comes first; searching uses the idle time, a few pages at a time.
+                let hits = search_pages(&pages, job, count);
+                let (id, done) = (job.id, job.next >= count);
+                if done {
+                    search = None;
+                }
+                if resp_tx.send(PdfMsg::Hits { id, hits, done }).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
             } else if next_size < count {
                 let end = (next_size + SIZE_CHUNK).min(count);
                 let aspects: Vec<f32> = (next_size..end).map(|i| aspect(&pages, i).unwrap_or(1.414)).collect();

@@ -2,6 +2,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=icons/app.ico");
+    println!("cargo:rerun-if-changed=app.manifest");
 
     // `cfg(windows)` here is the machine running the build; the target is what we embed for.
     #[cfg(windows)]

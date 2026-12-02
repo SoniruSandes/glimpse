@@ -51,7 +51,7 @@ pub fn install() -> windows::core::Result<HHOOK> {
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && crate::settings::enabled() {
+    if code == HC_ACTION as i32 && (crate::settings::desktop_enabled() || crate::settings::explorer_enabled()) {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let injected = kb.flags.0 & LLKHF_INJECTED.0 != 0;
         if kb.vkCode == VK_SPACE.0 as u32 && !injected {
@@ -100,6 +100,14 @@ unsafe fn target_with_focus() -> Option<Target> {
         "Progman" | "WorkerW" => (Target::Desktop, "SysListView32"),
         _ => return None,
     };
+    // Desktop and File Explorer are switched separately in the tray menu.
+    let allowed = match target {
+        Target::Desktop => crate::settings::desktop_enabled(),
+        Target::Folder(_) => crate::settings::explorer_enabled(),
+    };
+    if !allowed {
+        return None;
+    }
 
     let thread_id = GetWindowThreadProcessId(foreground, None);
     let mut info = GUITHREADINFO {

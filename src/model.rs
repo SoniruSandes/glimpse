@@ -1,4 +1,4 @@
-//! 3D model preview: OBJ (tobj), glTF / GLB (gltf), STL and PLY (small built-in parsers).
+//! 3D model preview: OBJ (tobj), glTF / GLB (gltf), STL, PLY, FBX and Blender .blend (built-in parsers, no C code).
 //!
 //! Loading happens on a background thread (`load`). Drawing is done on the GPU through an egui_glow paint
 //! callback, so there are no extra rendering dependencies and large meshes stay smooth. GL objects are created
@@ -31,9 +31,33 @@ use eframe::{
 
 use crate::{icons, theme};
 
-pub const MODEL_EXTS: &[&str] = &["obj", "stl", "ply", "gltf", "glb"];
+pub const MODEL_EXTS: &[&str] = &["obj", "stl", "ply", "gltf", "glb", "fbx", "blend"];
 
-const MAX_FILE_BYTES: u64 = 256 << 20;
+// Formats with their own file (src/model/*.rs). They share this file's private helpers (`use super::*`).
+mod blend;
+mod fbx;
+
+/// Above this size the preview asks before opening (loading needs several times the file size in memory).
+pub const CONFIRM_BYTES: u64 = 256 << 20;
+/// Hard limit for a model file.
+pub const MAX_FILE_BYTES: u64 = 1 << 30;
+
+/// Paths longer than Windows' 260-character limit only open with the `\\?\` prefix ("path not found" otherwise).
+#[cfg(windows)]
+fn fs_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if s.len() < 240 || !p.is_absolute() || s.starts_with(r"\\?\") {
+        return p.to_path_buf();
+    }
+    match s.strip_prefix(r"\\") {
+        Some(unc) => PathBuf::from(format!(r"\\?\UNC\{unc}")),
+        None => PathBuf::from(format!(r"\\?\{s}")),
+    }
+}
+#[cfg(not(windows))]
+fn fs_path(p: &Path) -> PathBuf {
+    p.to_path_buf()
+}
 const DEFAULT_COLOR: [f32; 3] = [0.78, 0.80, 0.84];
 
 // ------------------------------------------------------------------------------------------
@@ -105,6 +129,47 @@ fn rot_x(a: f32) -> M4 {
     m[10] = c;
     m
 }
+fn rot_y(a: f32) -> M4 {
+    let (s, c) = a.sin_cos();
+    let mut m = identity();
+    m[0] = c;
+    m[2] = -s;
+    m[8] = s;
+    m[10] = c;
+    m
+}
+fn rot_z(a: f32) -> M4 {
+    let (s, c) = a.sin_cos();
+    let mut m = identity();
+    m[0] = c;
+    m[1] = s;
+    m[4] = -s;
+    m[5] = c;
+    m
+}
+fn scale3(s: V3) -> M4 {
+    let mut m = identity();
+    m[0] = s[0];
+    m[5] = s[1];
+    m[10] = s[2];
+    m
+}
+/// Inverse of a pure rotation.
+fn transpose(m: &M4) -> M4 {
+    let mut r = [0.0; 16];
+    for c in 0..4 {
+        for row in 0..4 {
+            r[c * 4 + row] = m[row * 4 + c];
+        }
+    }
+    r
+}
+/// Euler angles in radians, applied in the order given by `seq` (axis numbers 0 = X, 1 = Y, 2 = Z, first one first).
+fn euler_matrix(angles: V3, seq: [usize; 3]) -> M4 {
+    let r = [rot_x(angles[0]), rot_y(angles[1]), rot_z(angles[2])];
+    mul(&r[seq[2]], &mul(&r[seq[1]], &r[seq[0]]))
+}
+
 fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> M4 {
     let t = 1.0 / (fovy * 0.5).tan();
     let mut m = [0.0; 16];
@@ -185,6 +250,8 @@ struct Part {
     first: u32,
     count: u32,
     slot: Option<usize>,
+    /// Big environment object (floor, dome, studio wall): hidden by default so the subject is what you see.
+    backdrop: bool,
 }
 
 #[derive(Default)]
@@ -196,9 +263,37 @@ pub struct Mesh {
     uv: Vec<[f32; 2]>,
     idx: Vec<u32>,
     parts: Vec<Part>,
+    /// Batches added while this is set are marked as backdrop.
+    backdrop_mode: bool,
 }
 
 impl Mesh {
+    /// Bounding box of the subject: the backdrop parts are left out (when there is anything else).
+    fn bounds(&self) -> (V3, V3) {
+        let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let mut grow = |p: &V3| {
+            for k in 0..3 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+            }
+        };
+        let any_front = self.parts.iter().any(|p| !p.backdrop);
+        let any_back = self.parts.iter().any(|p| p.backdrop);
+        if any_front && any_back {
+            for part in self.parts.iter().filter(|p| !p.backdrop) {
+                let end = ((part.first + part.count) as usize).min(self.idx.len());
+                for &i in &self.idx[part.first as usize..end] {
+                    if let Some(p) = self.pos.get(i as usize) {
+                        grow(p);
+                    }
+                }
+            }
+        } else {
+            self.pos.iter().for_each(|p| grow(p));
+        }
+        (min, max)
+    }
+
     /// Append one triangle batch. Missing normals are computed (smooth). `color` multiplies the vertex colours.
     fn add(
         &mut self,
@@ -238,9 +333,12 @@ impl Mesh {
         }
         self.idx.extend(idx.iter().map(|i| i + base));
         let count = self.idx.len() as u32 - first;
+        let backdrop = self.backdrop_mode;
         match self.parts.last_mut() {
-            Some(last) if last.slot == slot && last.first + last.count == first => last.count += count,
-            _ => self.parts.push(Part { first, count, slot }),
+            Some(last) if last.slot == slot && last.backdrop == backdrop && last.first + last.count == first => {
+                last.count += count
+            }
+            _ => self.parts.push(Part { first, count, slot, backdrop }),
         }
         Ok(())
     }
@@ -256,7 +354,7 @@ struct Slots {
 
 const MAX_SLOTS: usize = 64;
 /// Textures the model points at are decoded while loading, but only for the first few materials.
-const AUTO_DECODE_MAX: usize = 8;
+const AUTO_DECODE_MAX: usize = 24;
 
 impl Slots {
     fn named(&mut self, key: String, make: impl FnOnce(bool) -> Slot) -> Option<usize> {
@@ -287,6 +385,34 @@ impl Slots {
     }
 }
 
+/// Triangles of one material, built vertex by vertex with identical vertices welded (FBX, Blender).
+#[derive(Default)]
+struct Group {
+    pos: Vec<V3>,
+    nrm: Vec<V3>,
+    uv: Vec<[f32; 2]>,
+    col: Vec<V3>,
+    idx: Vec<u32>,
+    map: HashMap<(u32, u32, u32, u32), u32, BuildHasherDefault<Fx>>,
+}
+
+impl Group {
+    /// Index of the vertex for `key`; `make` builds it (position, normal, uv, colour) the first time.
+    fn vertex(&mut self, key: (u32, u32, u32, u32), make: impl FnOnce() -> (V3, V3, [f32; 2], V3)) -> u32 {
+        if let Some(&i) = self.map.get(&key) {
+            return i;
+        }
+        let (p, n, t, c) = make();
+        self.pos.push(p);
+        self.nrm.push(n);
+        self.uv.push(t);
+        self.col.push(c);
+        let i = (self.pos.len() - 1) as u32;
+        self.map.insert(key, i);
+        i
+    }
+}
+
 fn smooth_normals(pos: &[V3], idx: &[u32]) -> Vec<V3> {
     let mut n = vec![[0.0f32; 3]; pos.len()];
     for t in idx.chunks_exact(3) {
@@ -314,14 +440,16 @@ pub struct ModelData {
     flat: bool,
     /// No faces: draw the vertices as points (PLY scans / point clouds).
     points: bool,
+    /// Direction towards the scene's light (sun or the strongest lamp) in model space, when the file has one.
+    light: Option<V3>,
     /// Textures the model refers to (empty when it has no texture coordinates).
     slots: Vec<Slot>,
 }
 
 pub fn load(path: &Path) -> Result<ModelData, String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(fs_path(path)).map_err(|e| e.to_string())?;
     if meta.len() > MAX_FILE_BYTES {
-        return Err("This model file is too large to preview".into());
+        return Err("This model file is over 1 GB, which is too large to preview".into());
     }
     let ext = path
         .extension()
@@ -333,6 +461,8 @@ pub fn load(path: &Path) -> Result<ModelData, String> {
         "stl" => load_stl(path)?,
         "ply" => load_ply(path)?,
         "gltf" | "glb" => load_gltf(path)?,
+        "fbx" => fbx::load(path)?,
+        "blend" => blend::load(path)?,
         _ => return Err("Unsupported 3D format".into()),
     };
     if data.mesh.pos.is_empty() {
@@ -398,7 +528,7 @@ fn load_obj(path: &Path) -> Result<ModelData, String> {
         };
         mesh.add(&pos, (!nrm.is_empty()).then_some(nrm.as_slice()), None, color, has_uv.then_some(uv.as_slice()), slot, &m.indices)?;
     }
-    Ok(ModelData { mesh, format: "OBJ", zup: false, flat: false, points: false, slots: slots.list })
+    Ok(ModelData { mesh, format: "OBJ", zup: false, flat: false, points: false, light: None, slots: slots.list })
 }
 
 /// `map_Kd -s 1 1 1 wood.png` -> `wood.png` (MTL options come first, the file name is last).
@@ -467,7 +597,7 @@ fn parse_stl(b: &[u8]) -> Result<Vec<V3>, String> {
 }
 
 fn load_stl(path: &Path) -> Result<ModelData, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(fs_path(path)).map_err(|e| e.to_string())?;
     let tri_verts = parse_stl(&bytes)?;
     drop(bytes);
     // STL repeats every vertex for each triangle: weld identical ones (about 6x smaller on the GPU).
@@ -484,7 +614,7 @@ fn load_stl(path: &Path) -> Result<ModelData, String> {
     }
     let n = pos.len();
     let mesh = Mesh { pos, nrm: vec![[0.0; 3]; n], col: vec![DEFAULT_COLOR; n], idx, ..Default::default() };
-    Ok(ModelData { mesh, format: "STL", zup: true, flat: true, points: false, slots: Vec::new() })
+    Ok(ModelData { mesh, format: "STL", zup: true, flat: true, points: false, light: None, slots: Vec::new() })
 }
 
 // ---- PLY (ascii, binary little/big endian; vertices, optional normals + colours, polygon faces) ----
@@ -597,7 +727,7 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn load_ply(path: &Path) -> Result<ModelData, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(fs_path(path)).map_err(|e| e.to_string())?;
     let header_end = find_bytes(&bytes[..bytes.len().min(1 << 16)], b"end_header").ok_or("This isn't a PLY file")?;
     let mut body = header_end + b"end_header".len();
     while body < bytes.len() && bytes[body] != b'\n' {
@@ -735,7 +865,7 @@ fn load_ply(path: &Path) -> Result<ModelData, String> {
         mesh.nrm = vec![[0.0, 1.0, 0.0]; n];
         mesh.col = if has_c { col } else { vec![DEFAULT_COLOR; n] };
         mesh.pos = pos;
-        return Ok(ModelData { mesh, format: "PLY", zup: false, flat: false, points: true, slots: Vec::new() });
+        return Ok(ModelData { mesh, format: "PLY", zup: false, flat: false, points: true, light: None, slots: Vec::new() });
     }
     mesh.add(
         &pos,
@@ -746,7 +876,7 @@ fn load_ply(path: &Path) -> Result<ModelData, String> {
         None,
         &idx,
     )?;
-    Ok(ModelData { mesh, format: "PLY", zup: false, flat: false, points: false, slots: Vec::new() })
+    Ok(ModelData { mesh, format: "PLY", zup: false, flat: false, points: false, light: None, slots: Vec::new() })
 }
 
 // ---- glTF / GLB (geometry + base colour only; textures are skipped to stay light) ----
@@ -935,7 +1065,7 @@ fn load_gltf(path: &Path) -> Result<ModelData, String> {
     if mesh.pos.is_empty() {
         return Err("No triangle meshes found (Draco / meshopt-compressed glTF isn't supported)".into());
     }
-    Ok(ModelData { mesh, format: "glTF", zup: false, flat: false, points: false, slots: ctx.slots.list })
+    Ok(ModelData { mesh, format: "glTF", zup: false, flat: false, points: false, light: None, slots: ctx.slots.list })
 }
 
 // ------------------------------------------------------------------------------------------
@@ -957,7 +1087,7 @@ fn finish_image(img: image::DynamicImage) -> ImageData {
 }
 
 fn open_reader(path: &Path) -> Result<image::ImageReader<std::io::BufReader<std::fs::File>>, String> {
-    image::ImageReader::open(path)
+    image::ImageReader::open(fs_path(path))
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())
@@ -1141,6 +1271,10 @@ struct Draw {
     wire: u8,
     grid: bool,
     flat: bool,
+    /// Show the backdrop parts
+    backdrop: bool,
+    /// Direction towards the scene light in view space
+    light: Option<V3>,
 }
 
 const VERTEX_SHADER: &str = r#"
@@ -1179,6 +1313,8 @@ FIN vec2 v_uv;
 uniform float u_mode;   // 0 lit, 1 vertex colour as is (grid, points), 2 flat colour (wireframe)
 uniform float u_flat;   // 1: derive the normal from the screen-space slope of the surface
 uniform float u_use_tex; // 1: the colour comes from u_tex instead of the vertex colour
+uniform float u_has_light; // 1: light from u_light (the scene's sun / lamp, view space) instead of from the camera
+uniform vec3 u_light;
 uniform sampler2D u_tex;
 uniform vec3 u_color;
 void main() {
@@ -1192,14 +1328,15 @@ void main() {
     }
     vec3 n = (u_flat > 0.5) ? normalize(cross(dFdx(v_p), dFdy(v_p))) : normalize(v_n);
     if (n.z < 0.0) n = -n;   // two-sided: some files have flipped faces
-    vec3 l1 = normalize(vec3(-0.35, 0.55, 0.75));
+    vec3 l1 = (u_has_light > 0.5) ? normalize(u_light) : normalize(vec3(-0.35, 0.55, 0.75));
     vec3 l2 = normalize(vec3(0.60, -0.20, 0.40));
     float d1 = max(dot(n, l1), 0.0);
     float d2 = max(dot(n, l2), 0.0);
     vec3 e = normalize(-v_p);
     float s = pow(max(dot(n, normalize(l1 + e)), 0.0), 40.0);
     float sky = 0.5 + 0.5 * n.y;
-    vec3 light = vec3(0.20 + 0.12 * sky) + 0.60 * d1 + 0.18 * d2;
+    float fill = (u_has_light > 0.5) ? 0.06 : 0.18;
+    vec3 light = vec3(0.24 + 0.12 * sky) + 0.62 * d1 + fill * d2;
     FRAG = vec4(base * light + vec3(0.12 * s), 1.0);
 }
 "#;
@@ -1258,6 +1395,8 @@ struct GlRes {
     u_color: Option<glow::UniformLocation>,
     u_use_tex: Option<glow::UniformLocation>,
     u_tex: Option<glow::UniformLocation>,
+    u_has_light: Option<glow::UniformLocation>,
+    u_light: Option<glow::UniformLocation>,
 }
 
 unsafe fn compile(gl: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, String> {
@@ -1362,7 +1501,7 @@ impl GlRes {
 
             let mut parts = mesh.parts.clone();
             if parts.is_empty() {
-                parts.push(Part { first: 0, count: mesh.idx.len() as u32, slot: None });
+                parts.push(Part { first: 0, count: mesh.idx.len() as u32, slot: None, backdrop: false });
             }
 
             Ok(Self {
@@ -1384,6 +1523,8 @@ impl GlRes {
                 u_color: gl.get_uniform_location(program, "u_color"),
                 u_use_tex: gl.get_uniform_location(program, "u_use_tex"),
                 u_tex: gl.get_uniform_location(program, "u_tex"),
+                u_has_light: gl.get_uniform_location(program, "u_has_light"),
+                u_light: gl.get_uniform_location(program, "u_light"),
             })
         }
     }
@@ -1451,6 +1592,16 @@ impl GlRes {
         gl.uniform_1_f32(self.u_flat.as_ref(), if d.flat { 1.0 } else { 0.0 });
         gl.uniform_1_f32(self.u_use_tex.as_ref(), 0.0);
         gl.uniform_1_i32(self.u_tex.as_ref(), 0);
+        match d.light {
+            Some(l) => {
+                gl.uniform_1_f32(self.u_has_light.as_ref(), 1.0);
+                gl.uniform_3_f32(self.u_light.as_ref(), l[0], l[1], l[2]);
+            }
+            None => {
+                gl.uniform_1_f32(self.u_has_light.as_ref(), 0.0);
+                gl.uniform_3_f32(self.u_light.as_ref(), 0.0, 0.0, 1.0);
+            }
+        }
         gl.active_texture(glow::TEXTURE0);
 
         if d.grid {
@@ -1475,6 +1626,9 @@ impl GlRes {
                 }
                 // One draw call per run of triangles that share a texture.
                 for part in &self.parts {
+                    if part.backdrop && !d.backdrop {
+                        continue;
+                    }
                     let tex = part.slot.and_then(|s| self.tex.get(s).copied().flatten());
                     match tex {
                         Some(t) => {
@@ -1494,7 +1648,12 @@ impl GlRes {
                 gl.uniform_1_f32(self.u_mode.as_ref(), 2.0);
                 let c = if wire == 1 { [0.06, 0.07, 0.10] } else { [0.72, 0.82, 1.0] };
                 gl.uniform_3_f32(self.u_color.as_ref(), c[0], c[1], c[2]);
-                gl.draw_elements(glow::TRIANGLES, self.n_idx, glow::UNSIGNED_INT, 0);
+                for part in &self.parts {
+                    if part.backdrop && !d.backdrop {
+                        continue;
+                    }
+                    gl.draw_elements(glow::TRIANGLES, part.count as i32, glow::UNSIGNED_INT, (part.first * 4) as i32);
+                }
                 gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL);
             }
         }
@@ -1554,12 +1713,12 @@ impl Gpu {
 // ------------------------------------------------------------------------------------------
 
 const FOV_Y: f32 = 45.0 * PI / 180.0;
-const NEAR: f32 = 0.01;
-const FAR: f32 = 100.0;
+const NEAR: f32 = 0.02;
+const FAR: f32 = 1000.0;
 const PITCH_MAX: f32 = 1.55;
 const GRID_EXTENT: f32 = 1.6;
 const MIN_DIST: f32 = 0.05;
-const MAX_DIST: f32 = 40.0;
+const MAX_DIST: f32 = 300.0;
 
 pub struct ModelView {
     gpu: Arc<Mutex<Gpu>>,
@@ -1590,6 +1749,12 @@ pub struct ModelView {
     /// A native file dialog is open on its own thread.
     dialog_rx: Option<Receiver<Option<Pick>>>,
     tex_note: String,
+    /// Direction towards the scene's light (model space), and whether it is used instead of the camera light.
+    light: Option<V3>,
+    use_light: bool,
+    /// The model has big backdrop objects; are they shown?
+    has_backdrop: bool,
+    show_backdrop: bool,
 }
 
 fn count(n: usize) -> String {
@@ -1614,13 +1779,8 @@ fn size_text(v: f32) -> String {
 
 impl ModelView {
     pub fn new(d: ModelData) -> Self {
-        let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for p in &d.mesh.pos {
-            for k in 0..3 {
-                min[k] = min[k].min(p[k]);
-                max[k] = max[k].max(p[k]);
-            }
-        }
+        let (min, max) = d.mesh.bounds();
+        let has_backdrop = d.mesh.parts.iter().any(|p| p.backdrop);
         let tris = if d.points { 0 } else { d.mesh.idx.len() / 3 };
         let verts = d.mesh.pos.len();
         // Textures that came with the model are uploaded on the first paint.
@@ -1659,6 +1819,10 @@ impl ModelView {
             tex_rx: None,
             dialog_rx: None,
             tex_note: String::new(),
+            light: d.light,
+            use_light: true,
+            has_backdrop,
+            show_backdrop: false,
         }
     }
 
@@ -1837,9 +2001,20 @@ impl ModelView {
             (icons::ARROWS_OUT, dims),
             (
                 icons::EYE,
-                format!("{}-up · {} · {mode}", if self.zup { "Z" } else { "Y" }, if self.ortho { "Ortho" } else { "Perspective" }),
+                format!(
+                    "{}-up · {} · {mode}{}",
+                    if self.zup { "Z" } else { "Y" },
+                    if self.ortho { "Ortho" } else { "Perspective" },
+                    if self.light.is_some() && self.use_light { " · Scene light" } else { "" }
+                ),
             ),
         ];
+        if self.has_backdrop {
+            chips.push((
+                icons::EYE_SLASH,
+                if self.show_backdrop { "Extras shown · B".to_string() } else { "Extras hidden · B".to_string() },
+            ));
+        }
         if self.textured > 0 {
             chips.push((icons::IMAGE, format!("{} texture{}", self.textured, if self.textured == 1 { "" } else { "s" })));
         }
@@ -2016,6 +2191,12 @@ impl ModelView {
         if pressed(Key::T) {
             self.spin = !self.spin;
         }
+        if pressed(Key::L) && self.light.is_some() {
+            self.use_light = !self.use_light;
+        }
+        if pressed(Key::B) && self.has_backdrop {
+            self.show_backdrop = !self.show_backdrop;
+        }
         if pressed(Key::H) {
             self.help = !self.help;
         }
@@ -2039,6 +2220,10 @@ impl ModelView {
         let mv = mul(&view, &model);
         let grid_model = mul(&translate([0.0, self.floor_y(), 0.0]), &scale(GRID_EXTENT));
         let grid_mv = mul(&view, &grid_model);
+        let light = match (self.light, self.use_light) {
+            (Some(l), true) => Some(transform_dir(&mv, l)),
+            _ => None,
+        };
         Draw {
             mvp: mul(&proj, &mv),
             mv,
@@ -2047,6 +2232,8 @@ impl ModelView {
             wire: self.wire,
             grid: self.grid,
             flat: self.flat,
+            backdrop: self.show_backdrop,
+            light,
         }
     }
 
@@ -2069,6 +2256,12 @@ impl ModelView {
         s.push_str("  O                      Perspective / orthographic\n");
         s.push_str("  Z                      Swap Y-up and Z-up\n");
         s.push_str("  T                      Turntable spin\n");
+        if self.light.is_some() {
+            s.push_str("  L                      Scene light / camera light\n");
+        }
+        if self.has_backdrop {
+            s.push_str("  B                      Show / hide extras (floor, dome, unused objects)\n");
+        }
         s.push_str("  H                      This help");
         s
     }

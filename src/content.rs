@@ -9,7 +9,7 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
 };
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, TextStyle};
+use eframe::egui::{self, pos2, text::LayoutJob, vec2, Align2, Color32, FontId, Rect, RichText, Sense, TextFormat, TextStyle};
 use egui_extras::{Column, TableBuilder};
 
 use crate::{
@@ -18,6 +18,7 @@ use crate::{
     appinfo::{self, AppInfo},
     archive::{self, Entry, Listing},
     cards::{AepView, AppView},
+    find::{self, FindBar},
     folder::{self, FolderListing},
     htmlview::HtmlView,
     icons,
@@ -27,7 +28,7 @@ use crate::{
     passwords,
     theme,
     office::{self, Block, Sheet, Slide},
-    pdf::{self, PdfError, PdfLoaded, PdfMsg},
+    pdf::{self, PdfError, PdfHit, PdfLoaded, PdfMsg, PdfReq},
 };
 
 const MAX_TEXT_BYTES: u64 = 1 << 20; // 1 MiB
@@ -66,8 +67,14 @@ pub enum Loaded {
     Doc(Vec<Block>),
     Slides(Vec<Slide>),
     Archive(Listing),
-    Media { path: PathBuf, video: bool },
+    Media {
+        path: PathBuf,
+        #[allow(dead_code)] // the player works out for itself whether the file has a picture
+        video: bool,
+    },
     Model(Box<model::ModelData>),
+    /// A 3D file over the size where the preview asks before opening it.
+    BigModel { path: PathBuf, size: u64 },
     App(Box<AppInfo>),
     Aep(Box<AepInfo>),
     /// An image together with the other images in its folder (Left/Right to browse).
@@ -175,6 +182,15 @@ fn load_lnk(path: &Path, ctx: &egui::Context) -> Loaded {
 
 /// 3D models. If an .obj/.stl/.ply turns out not to be a model (e.g. a compiled Windows .obj), fall back to text.
 fn load_model(path: &Path, ext: &str) -> Loaded {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > model::CONFIRM_BYTES && meta.len() <= model::MAX_FILE_BYTES {
+            return Loaded::BigModel { path: path.to_path_buf(), size: meta.len() };
+        }
+    }
+    load_model_now(path, ext)
+}
+
+fn load_model_now(path: &Path, ext: &str) -> Loaded {
     match model::load(path) {
         Ok(data) => Loaded::Model(Box::new(data)),
         Err(e) if matches!(ext, "obj" | "stl" | "ply") => match load_text(path) {
@@ -460,11 +476,12 @@ fn chip(icon: &'static str, text: impl Into<String>) -> Chip {
 pub enum Content {
     Loading,
     Image(ImageView),
-    Text { lines: Vec<String>, truncated: bool, hl: Colors },
+    Text { lines: Vec<String>, truncated: bool, hl: Colors, find: TextFind },
     Html(Box<HtmlView>),
     Markdown(Box<MarkdownView>),
     Pdf(Box<PdfView>),
     PdfLocked(Box<PdfLockView>),
+    BigModel(Box<BigModelView>),
     Folder(Box<FolderView>),
     Table(TableView),
     Doc(DocView),
@@ -487,7 +504,7 @@ impl Content {
                 let tex = ctx.load_texture("preview", img, egui::TextureOptions::LINEAR);
                 Content::Image(ImageView { tex, size, zoom: 1.0, pan: egui::Vec2::ZERO, scale: 1.0 })
             }
-            Loaded::Text { lines, truncated, hl } => Content::Text { lines, truncated, hl },
+            Loaded::Text { lines, truncated, hl } => Content::Text { lines, truncated, hl, find: TextFind::default() },
             Loaded::Html { path, lines, truncated, hl } => Content::Html(Box::new(HtmlView::new(path, lines, truncated, hl))),
             Loaded::Markdown { path, doc, lines, truncated, hl } => {
                 Content::Markdown(Box::new(MarkdownView::new(ctx, path, doc, lines, truncated, hl)))
@@ -495,11 +512,9 @@ impl Content {
             Loaded::Pdf(p) => Content::Pdf(Box::new(PdfView::new(p))),
             Loaded::PdfLocked { path } => Content::PdfLocked(Box::new(PdfLockView::new(path))),
             Loaded::Folder(listing) => Content::Folder(Box::new(FolderView::new(ctx, listing))),
-            Loaded::Table(sheets) => Content::Table(TableView { sheets, active: 0 }),
+            Loaded::Table(sheets) => Content::Table(TableView::new(sheets)),
             Loaded::Doc(blocks) => Content::Doc(DocView::new(blocks)),
-            Loaded::Slides(slides) => {
-                Content::Slides(SlidesView { slides, current: 0, last_flip: 0.0, pager_clicks: (false, false) })
-            }
+            Loaded::Slides(slides) => Content::Slides(SlidesView::new(slides)),
             Loaded::Archive(listing) => Content::Archive(Box::new(ArchiveView::new(ctx, listing))),
             Loaded::Gallery { first, files, index } => {
                 Content::Gallery(Box::new(GalleryView::new(ctx, *first, files, index)))
@@ -509,11 +524,18 @@ impl Content {
                 Err(e) => Content::Failed(e),
             },
             Loaded::Model(data) => Content::Model(Box::new(ModelView::new(*data))),
+            Loaded::BigModel { path, size } => Content::BigModel(Box::new(BigModelView::new(path, size))),
             Loaded::App(info) => Content::App(Box::new(AppView::new(ctx, *info))),
             Loaded::Aep(info) => Content::Aep(Box::new(AepView::new(*info))),
             Loaded::Unsupported(msg) => Content::Unsupported(msg),
             Loaded::Failed(e) => Content::Failed(e),
         }
+    }
+
+    /// Content that keeps running (sound, picture, GPU scene) and so must be dropped the moment the selection
+    /// changes, rather than staying on screen while the next file loads.
+    pub fn must_drop_on_change(&self) -> bool {
+        matches!(self, Content::Media(_) | Content::Model(_) | Content::BigModel(_) | Content::Loading)
     }
 
     /// The content sits next to a file list (folder / archive view) that owns the arrow keys.
@@ -558,6 +580,22 @@ impl Content {
     }
 
     /// The window shape the content wants (audio: compact player; video: the picture's shape).
+    /// A sound file (no real video track): the title bar offers the mini player.
+    pub fn is_audio(&self) -> bool {
+        matches!(self, Content::Media(m) if m.is_audio())
+    }
+
+    /// The mini player is showing.
+    pub fn is_mini(&self) -> bool {
+        matches!(self, Content::Media(m) if m.is_mini())
+    }
+
+    pub fn set_mini(&mut self, on: bool) {
+        if let Content::Media(m) = self {
+            m.set_mini(on);
+        }
+    }
+
     pub fn window_hint(&self) -> Option<WindowHint> {
         match self {
             Content::Media(m) => m.window_hint(),
@@ -591,6 +629,7 @@ impl Content {
             Content::Markdown(m) => m.chips(),
             Content::Pdf(v) => vec![chip(icons::FILE_TEXT, format!("{} pages", v.page_count))],
             Content::PdfLocked(_) => vec![chip(icons::LOCK, "Password required")],
+            Content::BigModel(_) => vec![chip(icons::WARNING, "Large file")],
             Content::Table(t) => t.chips(),
             Content::Doc(d) => vec![chip(icons::FILE_TEXT, format!("~{} pages", d.page_count()))],
             Content::Slides(s) => vec![chip(icons::PRESENTATION_CHART, format!("{} slides", s.slides.len()))],
@@ -623,13 +662,29 @@ impl Content {
         }
     }
 
+    /// The Find box is open (Esc then closes it instead of the window).
+    pub fn find_open(&self) -> bool {
+        match self {
+            Content::Text { find, .. } => find.is_open(),
+            Content::Html(html) => html.find_open(),
+            Content::Markdown(md) => md.find_open(),
+            Content::Pdf(pdf) => pdf.find.open,
+            Content::Table(table) => table.find.open,
+            Content::Doc(doc) => doc.find.open,
+            Content::Slides(slides) => slides.find.open,
+            Content::Folder(folder) => folder.child.as_ref().map_or(false, |c| c.content.find_open()),
+            Content::Archive(archive) => archive.child.as_ref().map_or(false, |c| c.content.find_open()),
+            _ => false,
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         match self {
             Content::Loading => {
                 ui.centered_and_justified(|ui| ui.label(RichText::new("Loading…").weak()));
             }
             Content::Image(view) => view.ui(ui),
-            Content::Text { lines, hl, .. } => text_ui(ui, lines, hl.as_deref()),
+            Content::Text { lines, hl, find, .. } => text_ui(ui, lines, hl.as_deref(), find),
             Content::Html(html) => html.ui(ui),
             Content::Markdown(md) => md.ui(ui),
             Content::Pdf(view) => view.ui(ui),
@@ -637,6 +692,12 @@ impl Content {
                 // Once a password works, this view replaces itself with the PDF.
                 let replacement = lock.ui(ui);
                 if let Some(content) = replacement {
+                    *self = content;
+                }
+            }
+            Content::BigModel(big) => {
+                // After "Open anyway" this view replaces itself with the loaded model.
+                if let Some(content) = big.ui(ui) {
                     *self = content;
                 }
             }
@@ -680,6 +741,9 @@ fn notice(ui: &mut egui::Ui, glyph: &str, color: Color32, title: &str, detail: O
 
 /// Keys that mean "previous / next page / first / last".
 fn page_keys(ctx: &egui::Context) -> (bool, bool, bool, bool) {
+    if ctx.wants_keyboard_input() {
+        return (false, false, false, false); // typing in the find box (or a password box)
+    }
     ctx.input(|i| {
         (
             i.key_pressed(egui::Key::PageUp) || i.key_pressed(egui::Key::ArrowLeft),
@@ -803,25 +867,137 @@ impl ImageView {
 /// Optional syntax colours for a text view.
 pub type Colors = Option<Arc<highlight::Highlighted>>;
 
-pub(crate) fn text_ui(ui: &mut egui::Ui, lines: &[String], hl: Option<&highlight::Highlighted>) {
+/// Find state of a text / code view.
+#[derive(Default)]
+pub struct TextFind {
+    bar: FindBar,
+    /// Every match: (line, start byte, end byte).
+    hits: Vec<(usize, usize, usize)>,
+    /// Line -> index of its first match in `hits`.
+    line_first: HashMap<usize, usize>,
+    /// Match to scroll to on the next frame.
+    jump: Option<usize>,
+    top_line: usize,
+    offset: egui::Vec2,
+    view: egui::Vec2,
+}
+
+impl TextFind {
+    pub fn is_open(&self) -> bool {
+        self.bar.open
+    }
+
+    fn search(&mut self, lines: &[String]) {
+        self.hits.clear();
+        self.line_first.clear();
+        self.bar.capped = false;
+        if let Some(needle) = find::Needle::new(&self.bar.query, self.bar.case) {
+            let mut found: Vec<(usize, usize)> = Vec::new();
+            'lines: for (i, line) in lines.iter().enumerate() {
+                found.clear();
+                find::find_in(line, &needle, &mut found);
+                for &(start, end) in &found {
+                    if self.hits.len() >= find::MAX_HITS {
+                        self.bar.capped = true;
+                        break 'lines;
+                    }
+                    self.line_first.entry(i).or_insert(self.hits.len());
+                    self.hits.push((i, start, end));
+                }
+            }
+        }
+        self.bar.count = self.hits.len();
+        // Start at the first match on or below the top of the view.
+        self.bar.current = self.hits.iter().position(|h| h.0 >= self.top_line).unwrap_or(0);
+        self.jump = (!self.hits.is_empty()).then_some(self.bar.current);
+    }
+}
+
+pub(crate) fn text_ui(ui: &mut egui::Ui, lines: &[String], hl: Option<&highlight::Highlighted>, find: &mut TextFind) {
     if lines.is_empty() {
         ui.centered_and_justified(|ui| ui.weak("(empty file)"));
         return;
     }
+    let ctx = ui.ctx().clone();
+
+    // Find (Ctrl+F): the box, then what it asked for.
+    find.bar.ui(&ctx, ui.max_rect(), ui.id().with("text_find"));
+    if !find.bar.open {
+        if !find.hits.is_empty() {
+            find.hits.clear();
+            find.line_first.clear();
+        }
+    } else {
+        if find.bar.take_changed() {
+            find.search(lines);
+        }
+        let step = find.bar.take_step();
+        if step != 0 && find.bar.count > 0 {
+            find.bar.advance(step);
+            find.jump = Some(find.bar.current);
+        }
+    }
+
     let row_height = ui.text_style_height(&TextStyle::Monospace);
-    egui::ScrollArea::both()
-        .auto_shrink([false, false])
-        .show_rows(ui, row_height, lines.len(), |ui, range| {
-            let size = ui.text_style_height(&TextStyle::Monospace) * 0.92;
-            let base = ui.visuals().text_color();
-            for i in range {
-                let label = match hl {
-                    Some(hl) => egui::Label::new(hl.line_job(i, &lines[i], size, base)),
-                    None => egui::Label::new(RichText::new(&lines[i]).monospace()),
-                };
-                ui.add(label.wrap_mode(egui::TextWrapMode::Extend));
+    let spacing = ui.spacing().item_spacing.y;
+    let size = row_height * 0.92;
+    let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
+    if let Some(index) = find.jump.take() {
+        if let Some(&(line, start, _)) = find.hits.get(index) {
+            let view = if find.view.y > 0.0 { find.view } else { vec2(400.0, 300.0) };
+            let y = (line as f32 * (row_height + spacing) - view.y / 3.0).max(0.0);
+            // Sideways only when the match is outside the visible columns.
+            let glyph = ui.fonts(|f| f.glyph_width(&FontId::monospace(size), 'm'));
+            let column = lines[line][..start].chars().count() as f32 * glyph;
+            let x = if column < find.offset.x || column + glyph * 4.0 > find.offset.x + view.x - 24.0 {
+                (column - view.x * 0.3).max(0.0)
+            } else {
+                find.offset.x
+            };
+            area = area.scroll_offset(vec2(x, y));
+        }
+    }
+
+    let marking = find.bar.active();
+    let current = find.bar.current;
+    let (hits, line_first) = (&find.hits, &find.line_first);
+    let output = area.show_rows(ui, row_height, lines.len(), |ui, range| {
+        let base = ui.visuals().text_color();
+        for i in range {
+            // Matches on this line (byte ranges) and which of them is the current one.
+            let mut marks: Vec<(usize, usize)> = Vec::new();
+            let mut marked_current: Option<usize> = None;
+            if marking {
+                if let Some(&first) = line_first.get(&i) {
+                    for (k, h) in hits[first..].iter().enumerate() {
+                        if h.0 != i {
+                            break;
+                        }
+                        if first + k == current {
+                            marked_current = Some(marks.len());
+                        }
+                        marks.push((h.1, h.2));
+                    }
+                }
             }
-        });
+            let label = match (hl, marks.is_empty()) {
+                (Some(hl), _) => egui::Label::new(find::mark_job(hl.line_job(i, &lines[i], size, base), &marks, marked_current)),
+                (None, true) => egui::Label::new(RichText::new(&lines[i]).monospace()),
+                (None, false) => {
+                    let mut job = LayoutJob::single_section(
+                        lines[i].clone(),
+                        TextFormat { font_id: TextStyle::Monospace.resolve(ui.style()), color: base, ..Default::default() },
+                    );
+                    job.wrap.max_width = f32::INFINITY;
+                    egui::Label::new(find::mark_job(job, &marks, marked_current))
+                }
+            };
+            ui.add(label.wrap_mode(egui::TextWrapMode::Extend));
+        }
+    });
+    find.offset = output.state.offset;
+    find.view = output.inner_rect.size();
+    find.top_line = (find.offset.y / (row_height + spacing)).floor().max(0.0) as usize;
 }
 
 // ---- PDF: continuous scrolling, pages rendered on demand ----
@@ -835,12 +1011,23 @@ pub struct PdfView {
     aspects: Vec<f32>,
     textures: HashMap<u32, egui::TextureHandle>,
     last_requested: Vec<u32>,
-    req_tx: Sender<Vec<u32>>,
+    req_tx: Sender<PdfReq>,
     resp_rx: Receiver<PdfMsg>,
     current: u32,
     offset_y: f32,
     jump_to: Option<f32>,
     pager_clicks: (bool, bool),
+    /// Messages received but not yet handled (page uploads are spread over several frames).
+    stash: std::collections::VecDeque<PdfMsg>,
+    /// Find (Ctrl+F): matches arrive from the worker in page order.
+    pub find: FindBar,
+    hits: Vec<PdfHit>,
+    /// Page -> indices into `hits`.
+    page_hits: HashMap<u32, Vec<usize>>,
+    search_id: u64,
+    searching: bool,
+    scroll_hit: Option<usize>,
+    view_h: f32,
 }
 
 impl PdfView {
@@ -856,14 +1043,54 @@ impl PdfView {
             offset_y: 0.0,
             jump_to: None,
             pager_clicks: (false, false),
+            stash: std::collections::VecDeque::new(),
+            find: FindBar::new(),
+            hits: Vec::new(),
+            page_hits: HashMap::new(),
+            search_id: 0,
+            searching: false,
+            scroll_hit: None,
+            view_h: 400.0,
         }
+    }
+
+    fn start_search(&mut self) {
+        self.search_id += 1;
+        self.hits.clear();
+        self.page_hits.clear();
+        self.find.count = 0;
+        self.find.current = 0;
+        self.find.capped = false;
+        self.scroll_hit = None;
+        self.searching = !self.find.query.is_empty();
+        self.find.busy = self.searching;
+        let _ = self.req_tx.send(PdfReq::Search { id: self.search_id, query: self.find.query.clone(), case: self.find.case });
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let area_rect = ui.max_rect();
 
-        while let Ok(msg) = self.resp_rx.try_recv() {
+        // Uploading a rendered page (~11 MB) to the GPU is the expensive part, so do at most ONE per frame and
+        // ask for another frame if more are waiting. Doing several in one frame is what made scrolling stutter.
+        // Size messages are cheap and are all taken.
+        let mut uploaded = false;
+        loop {
+            if uploaded {
+                // Something is still queued: come back next frame for it.
+                if let Ok(msg) = self.resp_rx.try_recv() {
+                    self.stash.push_back(msg);
+                    ctx.request_repaint();
+                }
+                break;
+            }
+            let msg = match self.stash.pop_front() {
+                Some(m) => m,
+                None => match self.resp_rx.try_recv() {
+                    Ok(m) => m,
+                    Err(_) => break,
+                },
+            };
             match msg {
                 PdfMsg::Sizes { start, aspects } => {
                     for (k, aspect) in aspects.into_iter().enumerate() {
@@ -872,10 +1099,57 @@ impl PdfView {
                         }
                     }
                 }
+                PdfMsg::Hits { id, hits, done } => {
+                    if id == self.search_id && self.searching {
+                        let had_none = self.hits.is_empty();
+                        for hit in hits {
+                            self.page_hits.entry(hit.page).or_default().push(self.hits.len());
+                            self.hits.push(hit);
+                        }
+                        self.find.count = self.hits.len();
+                        self.find.capped = self.hits.len() >= pdf::MAX_PDF_HITS;
+                        self.find.busy = !done;
+                        if had_none && !self.hits.is_empty() {
+                            self.find.current = 0;
+                            self.scroll_hit = Some(0);
+                        }
+                    }
+                }
                 PdfMsg::Page(index, image) => {
+                    // A page that scrolled far away while it was rendering is not worth uploading.
+                    if !self.last_requested.contains(&index) && self.textures.len() >= 4 {
+                        continue;
+                    }
                     let tex = ctx.load_texture(format!("pdf-page-{index}"), image, egui::TextureOptions::LINEAR);
                     self.textures.insert(index, tex);
+                    uploaded = true;
                 }
+            }
+        }
+        if !self.stash.is_empty() {
+            ctx.request_repaint();
+        }
+
+        // Find (Ctrl+F): the box, then what it asked for.
+        self.find.ui(&ctx, area_rect, ui.id().with("pdf_find"));
+        if !self.find.open {
+            if self.searching {
+                self.searching = false;
+                self.search_id += 1;
+                let _ = self.req_tx.send(PdfReq::Search { id: self.search_id, query: String::new(), case: false });
+            }
+            if !self.hits.is_empty() {
+                self.hits.clear();
+                self.page_hits.clear();
+            }
+        } else {
+            if self.find.take_changed() {
+                self.start_search();
+            }
+            let step = self.find.take_step();
+            if step != 0 && self.find.count > 0 {
+                self.find.advance(step);
+                self.scroll_hit = Some(self.find.current);
             }
         }
 
@@ -908,12 +1182,26 @@ impl PdfView {
             self.jump_to = Some((tops[page as usize] - PAGE_GAP).max(0.0));
         }
 
+        if let Some(k) = self.scroll_hit.take() {
+            if let Some(hit) = self.hits.get(k) {
+                if let Some(&top) = tops.get(hit.page as usize) {
+                    // A match with a position goes about a third of the way down the view; otherwise the page top.
+                    let inside = hit.rects.first().map_or(0.0, |r| r[1] * page_w * self.aspects[hit.page as usize]);
+                    let y = if hit.rects.is_empty() { top - PAGE_GAP } else { top + inside - self.view_h / 3.0 };
+                    self.jump_to = Some(y.max(0.0));
+                }
+            }
+        }
+
         let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
         if let Some(offset) = self.jump_to.take() {
             area = area.vertical_scroll_offset(offset);
         }
         let aspects = &self.aspects;
         let textures = &self.textures;
+        let (hits, page_hits) = (&self.hits, &self.page_hits);
+        let marking = self.find.open && !hits.is_empty();
+        let current_hit = self.find.current;
         let output = area.show_viewport(ui, |ui, viewport| {
             ui.set_height(total_height);
             let origin = ui.min_rect().min;
@@ -947,12 +1235,45 @@ impl PdfView {
                         );
                     }
                 }
+                // Find: the matches on this page.
+                if marking {
+                    if let Some(list) = page_hits.get(&(i as u32)) {
+                        for &k in list {
+                            let is_current = k == current_hit;
+                            if hits[k].rects.is_empty() {
+                                // No word positions (Windows): a marker beside the page.
+                                let (width, color) = if is_current {
+                                    (5.0, Color32::from_rgb(255, 150, 40))
+                                } else {
+                                    (3.0, Color32::from_rgba_unmultiplied(255, 210, 0, 150))
+                                };
+                                let bar = Rect::from_min_size(pos2(rect.left() - width - 3.0, rect.top()), vec2(width, height));
+                                ui.painter().rect_filled(bar, 2.0, color);
+                                continue;
+                            }
+                            for r in &hits[k].rects {
+                                let word = Rect::from_min_max(
+                                    pos2(rect.left() + r[0] * page_w, rect.top() + r[1] * height),
+                                    pos2(rect.left() + r[2] * page_w, rect.top() + r[3] * height),
+                                )
+                                .expand(1.0);
+                                if is_current {
+                                    ui.painter().rect_filled(word, 2.0, Color32::from_rgba_unmultiplied(255, 140, 0, 130));
+                                    ui.painter().rect_stroke(word, 2.0, egui::Stroke::new(1.5, Color32::from_rgb(255, 140, 0)));
+                                } else {
+                                    ui.painter().rect_filled(word, 2.0, Color32::from_rgba_unmultiplied(255, 215, 0, 95));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             wanted
         });
 
         self.offset_y = output.state.offset.y;
         let view_h = output.inner_rect.height();
+        self.view_h = view_h;
         let probe = self.offset_y + view_h * 0.35;
         self.current = tops.iter().rposition(|&t| t - PAGE_GAP / 2.0 <= probe).unwrap_or(0) as u32;
 
@@ -965,7 +1286,7 @@ impl PdfView {
             dist(a).total_cmp(&dist(b))
         });
         if missing != self.last_requested {
-            let _ = self.req_tx.send(missing.clone());
+            let _ = self.req_tx.send(PdfReq::Pages(missing.clone()));
             self.last_requested = missing;
         }
 
@@ -996,6 +1317,21 @@ impl PdfView {
 pub struct TableView {
     sheets: Vec<Sheet>,
     active: usize,
+    /// Find (Ctrl+F)
+    pub find: FindBar,
+    hits: Vec<TableHit>,
+    /// Matches in the sheet on screen: (row, column) -> (start, end, index in `hits`).
+    cell_hits: HashMap<(usize, usize), Vec<(usize, usize, usize)>>,
+    cell_hits_sheet: usize,
+    scroll_to: Option<usize>,
+}
+
+struct TableHit {
+    sheet: usize,
+    row: usize,
+    col: usize,
+    start: usize,
+    end: usize,
 }
 
 fn col_letter(mut n: usize) -> String {
@@ -1011,6 +1347,63 @@ fn col_letter(mut n: usize) -> String {
 }
 
 impl TableView {
+    fn new(sheets: Vec<Sheet>) -> Self {
+        Self {
+            sheets,
+            active: 0,
+            find: FindBar::new(),
+            hits: Vec::new(),
+            cell_hits: HashMap::new(),
+            cell_hits_sheet: 0,
+            scroll_to: None,
+        }
+    }
+
+    fn search(&mut self) {
+        self.hits.clear();
+        self.find.capped = false;
+        if let Some(needle) = find::Needle::new(&self.find.query, self.find.case) {
+            let mut found: Vec<(usize, usize)> = Vec::new();
+            'all: for (si, sheet) in self.sheets.iter().enumerate() {
+                for (r, row) in sheet.rows.iter().enumerate() {
+                    for (c, cell) in row.iter().enumerate() {
+                        found.clear();
+                        find::find_in(cell, &needle, &mut found);
+                        for &(start, end) in &found {
+                            if self.hits.len() >= find::MAX_HITS {
+                                self.find.capped = true;
+                                break 'all;
+                            }
+                            self.hits.push(TableHit { sheet: si, row: r, col: c, start, end });
+                        }
+                    }
+                }
+            }
+        }
+        self.find.count = self.hits.len();
+        // Prefer a match in the sheet on screen.
+        self.find.current = self.hits.iter().position(|h| h.sheet == self.active).unwrap_or(0);
+        self.go_to_hit();
+    }
+
+    fn go_to_hit(&mut self) {
+        if let Some(hit) = self.hits.get(self.find.current) {
+            self.active = hit.sheet;
+            self.scroll_to = Some(self.find.current);
+            self.rebuild_cell_hits();
+        }
+    }
+
+    fn rebuild_cell_hits(&mut self) {
+        self.cell_hits.clear();
+        self.cell_hits_sheet = self.active;
+        for (k, h) in self.hits.iter().enumerate() {
+            if h.sheet == self.active {
+                self.cell_hits.entry((h.row, h.col)).or_default().push((h.start, h.end, k));
+            }
+        }
+    }
+
     fn chips(&self) -> Vec<Chip> {
         let Some(sheet) = self.sheets.get(self.active) else { return Vec::new() };
         vec![
@@ -1023,6 +1416,25 @@ impl TableView {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
+        // Find (Ctrl+F): the box, then what it asked for.
+        let ctx = ui.ctx().clone();
+        self.find.ui(&ctx, ui.max_rect(), ui.id().with("table_find"));
+        if !self.find.open {
+            if !self.hits.is_empty() {
+                self.hits.clear();
+                self.cell_hits.clear();
+            }
+        } else {
+            if self.find.take_changed() {
+                self.search();
+            }
+            let step = self.find.take_step();
+            if step != 0 && self.find.count > 0 {
+                self.find.advance(step);
+                self.go_to_hit();
+            }
+        }
+
         if self.sheets.len() > 1 {
             ui.horizontal_wrapped(|ui| {
                 for (i, sheet) in self.sheets.iter().enumerate() {
@@ -1031,6 +1443,13 @@ impl TableView {
             });
             ui.separator();
         }
+        if self.cell_hits_sheet != self.active && !self.hits.is_empty() {
+            self.rebuild_cell_hits(); // another sheet tab was clicked
+        }
+        let scroll_row = self.scroll_to.and_then(|k| self.hits.get(k)).map(|h| h.row);
+        let scrolling = self.scroll_to.take().is_some();
+        let (cell_hits, current) = (&self.cell_hits, self.find.current);
+        let marking = self.find.open && !cell_hits.is_empty();
         let Some(sheet) = self.sheets.get(self.active) else { return };
         if sheet.rows.is_empty() {
             ui.centered_and_justified(|ui| ui.weak("(empty sheet)"));
@@ -1046,6 +1465,9 @@ impl TableView {
                     .column(Column::exact(52.0));
                 for _ in 0..sheet.ncols {
                     builder = builder.column(Column::initial(120.0).at_least(40.0).clip(true));
+                }
+                if let Some(row) = scroll_row {
+                    builder = builder.scroll_to_row(row, Some(egui::Align::Center));
                 }
                 builder
                     .header(22.0, |mut header| {
@@ -1067,7 +1489,31 @@ impl TableView {
                             for c in 0..sheet.ncols {
                                 row.col(|ui| {
                                     if let Some(value) = sheet.rows[r].get(c) {
-                                        ui.add(egui::Label::new(value).wrap_mode(egui::TextWrapMode::Truncate));
+                                        let list = if marking { cell_hits.get(&(r, c)) } else { None };
+                                        match list {
+                                            Some(list) => {
+                                                let ranges: Vec<(usize, usize)> = list.iter().map(|h| (h.0, h.1)).collect();
+                                                let cur = list.iter().position(|h| h.2 == current);
+                                                let job = LayoutJob::single_section(
+                                                    value.clone(),
+                                                    TextFormat {
+                                                        font_id: TextStyle::Body.resolve(ui.style()),
+                                                        color: ui.visuals().text_color(),
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                                let response = ui.add(
+                                                    egui::Label::new(find::mark_job(job, &ranges, cur))
+                                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                                                );
+                                                if scrolling && cur.is_some() {
+                                                    response.scroll_to_me(Some(egui::Align::Center)); // sideways too
+                                                }
+                                            }
+                                            None => {
+                                                ui.add(egui::Label::new(value).wrap_mode(egui::TextWrapMode::Truncate));
+                                            }
+                                        }
                                     }
                                 });
                             }
@@ -1087,11 +1533,85 @@ pub struct DocView {
     total_h: f32,
     jump_to: Option<f32>,
     pager_clicks: (bool, bool),
+    /// Find (Ctrl+F)
+    pub find: FindBar,
+    hits: Vec<DocHit>,
+    /// `hits[block_first[i]..block_first[i + 1]]` are the matches in block i.
+    block_first: Vec<usize>,
+    /// Top of each block from the last frame (scroll-content coordinates).
+    block_y: Vec<f32>,
+    scroll_block: Option<usize>,
 }
+
+struct DocHit {
+    block: usize,
+    /// (row, column) when the match is in a table cell.
+    cell: Option<(usize, usize)>,
+    start: usize,
+    end: usize,
+}
+
+/// A bullet is drawn as "•  text": the match offsets inside the text are shifted by this.
+const BULLET: &str = "•  ";
 
 impl DocView {
     fn new(blocks: Vec<Block>) -> Self {
-        Self { blocks, offset_y: 0.0, view_h: 1.0, total_h: 1.0, jump_to: None, pager_clicks: (false, false) }
+        Self {
+            blocks,
+            offset_y: 0.0,
+            view_h: 1.0,
+            total_h: 1.0,
+            jump_to: None,
+            pager_clicks: (false, false),
+            find: FindBar::new(),
+            hits: Vec::new(),
+            block_first: Vec::new(),
+            block_y: Vec::new(),
+            scroll_block: None,
+        }
+    }
+
+    fn search(&mut self) {
+        self.hits.clear();
+        self.find.capped = false;
+        self.block_first = vec![0; self.blocks.len() + 1];
+        if let Some(needle) = find::Needle::new(&self.find.query, self.find.case) {
+            let mut found: Vec<(usize, usize)> = Vec::new();
+            let mut scan = |hits: &mut Vec<DocHit>, block: usize, cell: Option<(usize, usize)>, text: &str| {
+                found.clear();
+                find::find_in(text, &needle, &mut found);
+                for &(start, end) in &found {
+                    if hits.len() < find::MAX_HITS {
+                        hits.push(DocHit { block, cell, start, end });
+                    }
+                }
+            };
+            for (i, block) in self.blocks.iter().enumerate() {
+                self.block_first[i] = self.hits.len();
+                match block {
+                    Block::Heading(_, text) | Block::Para(text) | Block::Bullet(text) => scan(&mut self.hits, i, None, text),
+                    Block::Table(rows) => {
+                        for (r, row) in rows.iter().enumerate() {
+                            for (c, cell) in row.iter().enumerate() {
+                                scan(&mut self.hits, i, Some((r, c)), cell);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let n = self.blocks.len();
+        self.block_first[n] = self.hits.len();
+        self.find.capped = self.hits.len() >= find::MAX_HITS;
+        self.find.count = self.hits.len();
+        // Start at the first match on or below what is on screen.
+        let top = self.offset_y;
+        self.find.current = self
+            .hits
+            .iter()
+            .position(|h| self.block_y.get(h.block).map_or(true, |y| *y + 4.0 >= top))
+            .unwrap_or(0);
+        self.scroll_block = self.hits.get(self.find.current).map(|h| h.block);
     }
 
     fn page_count(&self) -> u32 {
@@ -1113,6 +1633,29 @@ impl DocView {
         }
         let ctx = ui.ctx().clone();
         let area_rect = ui.max_rect();
+
+        // Find (Ctrl+F): the box, then what it asked for.
+        self.find.ui(&ctx, area_rect, ui.id().with("doc_find"));
+        if !self.find.open {
+            if !self.hits.is_empty() {
+                self.hits.clear();
+            }
+        } else {
+            if self.find.take_changed() {
+                self.search();
+            }
+            let find_step = self.find.take_step();
+            if find_step != 0 && self.find.count > 0 {
+                self.find.advance(find_step);
+                self.scroll_block = self.hits.get(self.find.current).map(|h| h.block);
+            }
+        }
+        if let Some(block) = self.scroll_block.take() {
+            if let Some(&y) = self.block_y.get(block) {
+                self.jump_to = Some((y - self.view_h / 3.0).max(0.0));
+            }
+        }
+
         let (prev, next) = std::mem::take(&mut self.pager_clicks);
         let (k_prev, k_next, k_first, k_last) = page_keys(&ctx);
         let step = self.view_h * 0.9;
@@ -1131,13 +1674,35 @@ impl DocView {
             area = area.vertical_scroll_offset(offset);
         }
         let blocks = &self.blocks;
+        let marking = self.find.open && !self.hits.is_empty();
+        let (hits, block_first, current) = (&self.hits, &self.block_first, self.find.current);
+        // Matches of one text (a block, or a table cell) as byte ranges, and which one is the current match.
+        let marks_of = |block: usize, cell: Option<(usize, usize)>, shift: usize| -> (Vec<(usize, usize)>, Option<usize>) {
+            let mut ranges = Vec::new();
+            let mut cur = None;
+            if marking && block + 1 < block_first.len() {
+                for k in block_first[block]..block_first[block + 1] {
+                    let h = &hits[k];
+                    if h.cell == cell {
+                        if k == current {
+                            cur = Some(ranges.len());
+                        }
+                        ranges.push((h.start + shift, h.end + shift));
+                    }
+                }
+            }
+            (ranges, cur)
+        };
         let output = area.show(ui, |ui| {
+            let origin = ui.min_rect().top();
+            let mut ys: Vec<f32> = Vec::with_capacity(blocks.len());
             // A centred reading column.
             let side = ((ui.available_width() - 800.0) / 2.0).max(0.0);
             egui::Frame::none()
                 .outer_margin(egui::Margin::symmetric(side, 10.0))
                 .show(ui, |ui| {
                     for (i, block) in blocks.iter().enumerate() {
+                        ys.push(ui.cursor().top() - origin);
                         match block {
                             Block::Heading(level, text) => {
                                 let size = match *level {
@@ -1147,19 +1712,44 @@ impl DocView {
                                     _ => 17.0,
                                 };
                                 ui.add_space(8.0);
-                                ui.label(RichText::new(text).size(size).strong());
+                                let (ranges, cur) = marks_of(i, None, 0);
+                                if ranges.is_empty() {
+                                    ui.label(RichText::new(text).size(size).strong());
+                                } else {
+                                    let color = ui.visuals().strong_text_color();
+                                    find::label(ui, text, FontId::proportional(size), color, &ranges, cur);
+                                }
                             }
                             Block::Para(text) => {
-                                ui.label(text);
+                                let (ranges, cur) = marks_of(i, None, 0);
+                                if ranges.is_empty() {
+                                    ui.label(text);
+                                } else {
+                                    let (font, color) = (TextStyle::Body.resolve(ui.style()), ui.visuals().text_color());
+                                    find::label(ui, text, font, color, &ranges, cur);
+                                }
                             }
                             Block::Bullet(text) => {
-                                ui.label(format!("•  {text}"));
+                                let (ranges, cur) = marks_of(i, None, BULLET.len());
+                                if ranges.is_empty() {
+                                    ui.label(format!("{BULLET}{text}"));
+                                } else {
+                                    let (font, color) = (TextStyle::Body.resolve(ui.style()), ui.visuals().text_color());
+                                    find::label(ui, &format!("{BULLET}{text}"), font, color, &ranges, cur);
+                                }
                             }
                             Block::Table(rows) => {
                                 egui::Grid::new(("docx_table", i)).striped(true).show(ui, |ui| {
-                                    for row in rows {
-                                        for cell in row {
-                                            ui.label(cell);
+                                    for (r, row) in rows.iter().enumerate() {
+                                        for (c, cell) in row.iter().enumerate() {
+                                            let (ranges, cur) = marks_of(i, Some((r, c)), 0);
+                                            if ranges.is_empty() {
+                                                ui.label(cell);
+                                            } else {
+                                                let (font, color) =
+                                                    (TextStyle::Body.resolve(ui.style()), ui.visuals().text_color());
+                                                find::label(ui, cell, font, color, &ranges, cur);
+                                            }
                                         }
                                         ui.end_row();
                                     }
@@ -1169,7 +1759,9 @@ impl DocView {
                         ui.add_space(4.0);
                     }
                 });
+            ys
         });
+        self.block_y = output.inner;
         self.offset_y = output.state.offset.y;
         self.view_h = output.inner_rect.height();
         self.total_h = output.content_size.y;
@@ -1197,9 +1789,53 @@ pub struct SlidesView {
     current: usize,
     last_flip: f64,
     pager_clicks: (bool, bool),
+    /// Find (Ctrl+F)
+    pub find: FindBar,
+    hits: Vec<SlideHit>,
+}
+
+struct SlideHit {
+    slide: usize,
+    para: usize,
+    start: usize,
+    end: usize,
 }
 
 impl SlidesView {
+    fn new(slides: Vec<Slide>) -> Self {
+        Self { slides, current: 0, last_flip: 0.0, pager_clicks: (false, false), find: FindBar::new(), hits: Vec::new() }
+    }
+
+    fn search(&mut self) {
+        self.hits.clear();
+        if let Some(needle) = find::Needle::new(&self.find.query, self.find.case) {
+            let mut found: Vec<(usize, usize)> = Vec::new();
+            'all: for (si, slide) in self.slides.iter().enumerate() {
+                for (pi, para) in slide.paras.iter().enumerate() {
+                    found.clear();
+                    find::find_in(para, &needle, &mut found);
+                    for &(start, end) in &found {
+                        if self.hits.len() >= find::MAX_HITS {
+                            break 'all;
+                        }
+                        self.hits.push(SlideHit { slide: si, para: pi, start, end });
+                    }
+                }
+            }
+        }
+        self.find.capped = self.hits.len() >= find::MAX_HITS;
+        self.find.count = self.hits.len();
+        // First match on this slide or later.
+        self.find.current = self.hits.iter().position(|h| h.slide >= self.current).unwrap_or(0);
+        self.go_to_hit();
+    }
+
+    fn go_to_hit(&mut self) {
+        if let Some(hit) = self.hits.get(self.find.current) {
+            self.current = hit.slide;
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui) {
         if self.slides.is_empty() {
             notice(ui, icons::PRESENTATION_CHART, Color32::from_gray(150), "No slides found", None);
@@ -1208,6 +1844,24 @@ impl SlidesView {
         let ctx = ui.ctx().clone();
         let area_rect = ui.max_rect();
         let last = self.slides.len() - 1;
+
+        // Find (Ctrl+F): the box, then what it asked for.
+        self.find.ui(&ctx, area_rect, ui.id().with("slides_find"));
+        if !self.find.open {
+            if !self.hits.is_empty() {
+                self.hits.clear();
+            }
+        } else {
+            if self.find.take_changed() {
+                self.search();
+            }
+            let find_step = self.find.take_step();
+            if find_step != 0 && self.find.count > 0 {
+                self.find.advance(find_step);
+                self.go_to_hit();
+            }
+        }
+
         let (prev, next) = std::mem::take(&mut self.pager_clicks);
         let (k_prev, k_next, k_first, k_last) = page_keys(&ctx);
 
@@ -1235,6 +1889,7 @@ impl SlidesView {
             self.last_flip = now;
         }
 
+        let shown = self.current;
         let slide = &self.slides[self.current];
         let side = ((ui.available_width() - 900.0) / 2.0).max(12.0);
         egui::Frame::none()
@@ -1246,11 +1901,32 @@ impl SlidesView {
                 ui.set_width(ui.available_width());
                 ui.set_min_height((ui.available_height() - 100.0).max(120.0));
                 for (j, para) in slide.paras.iter().enumerate() {
-                    if j == 0 {
-                        ui.label(RichText::new(para.as_str()).size(28.0).strong());
-                        ui.add_space(10.0);
+                    // Matches in this paragraph (only while the box is open).
+                    let mut ranges: Vec<(usize, usize)> = Vec::new();
+                    let mut cur: Option<usize> = None;
+                    if self.find.open {
+                        for (k, h) in self.hits.iter().enumerate() {
+                            if h.slide == shown && h.para == j {
+                                if k == self.find.current {
+                                    cur = Some(ranges.len());
+                                }
+                                ranges.push((h.start, h.end));
+                            }
+                        }
+                    }
+                    let size = if j == 0 { 28.0 } else { 16.0 };
+                    if ranges.is_empty() {
+                        if j == 0 {
+                            ui.label(RichText::new(para.as_str()).size(size).strong());
+                        } else {
+                            ui.label(RichText::new(para.as_str()).size(size));
+                        }
                     } else {
-                        ui.label(RichText::new(para.as_str()).size(16.0));
+                        let color = if j == 0 { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+                        find::label(ui, para, FontId::proportional(size), color, &ranges, cur);
+                    }
+                    if j == 0 {
+                        ui.add_space(10.0);
                     }
                 }
             });
@@ -1318,8 +1994,9 @@ impl ArchiveView {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let typing = ctx.wants_keyboard_input();
         let (down, up) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp)));
-        let mut clicked: Option<usize> = if down || up { self.step(down) } else { None };
+        let mut clicked: Option<usize> = if !typing && (down || up) { self.step(down) } else { None };
 
         let scroll_to = self.scroll_to.take();
         let selected = self.selected;
@@ -1375,6 +2052,97 @@ impl ArchiveView {
 }
 
 // ---- password-protected PDF ----
+
+/// "This 3D file is big: it would use a lot of memory. Proceed?" Shown instead of loading files over
+/// `model::CONFIRM_BYTES`; "Open anyway" loads the model on a background thread and replaces this view.
+pub struct BigModelView {
+    path: PathBuf,
+    size: u64,
+    attempt: Option<Receiver<Loaded>>,
+}
+
+impl BigModelView {
+    fn new(path: PathBuf, size: u64) -> Self {
+        Self { path, size, attempt: None }
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let path = self.path.clone();
+        let job_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_model_now(&path, &ext)))
+                .unwrap_or_else(|_| Loaded::Failed("This 3D file couldn't be read".into()));
+            let _ = tx.send(loaded);
+            job_ctx.request_repaint();
+        });
+        self.attempt = Some(rx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) -> Option<Content> {
+        let ctx = ui.ctx().clone();
+        let arrived = self.attempt.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(loaded) = arrived {
+            self.attempt = None;
+            return Some(Content::from_loaded(&ctx, loaded));
+        }
+
+        let busy = self.attempt.is_some();
+        let (mut open, mut skip) = (false, false);
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.12).max(8.0));
+            egui::Frame::none()
+                .fill(theme::CARD_FILL)
+                .rounding(egui::Rounding::same(16.0))
+                .stroke(egui::Stroke::new(1.0_f32, Color32::from_white_alpha(22)))
+                .inner_margin(egui::Margin::same(26.0))
+                .show(ui, |ui| {
+                    ui.set_width(CARD_WIDTH);
+                    ui.vertical_centered(|ui| {
+                        ui.label(theme::icon_text(icons::WARNING, 38.0).color(Color32::from_rgb(240, 170, 80)));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Large 3D file").size(18.0).strong());
+                        ui.add_space(6.0);
+                        let text = if busy {
+                            format!("Opening {} …", human_size(self.size))
+                        } else {
+                            format!(
+                                "This file is {}. Opening it would consume more resources on your device \
+                                 (memory and time).\n\nDo you want to proceed?",
+                                human_size(self.size)
+                            )
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(text).color(Color32::from_gray(200)))
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                        ui.add_space(14.0);
+                        if busy {
+                            ui.spinner();
+                        } else {
+                            if ui.add(egui::Button::new("Open anyway").min_size(vec2(180.0, 32.0))).clicked() {
+                                open = true;
+                            }
+                            if ui.add(egui::Button::new("Skip").min_size(vec2(180.0, 32.0))).clicked() {
+                                skip = true;
+                            }
+                        }
+                    });
+                });
+        });
+        if busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if open {
+            self.start(&ctx);
+        }
+        if skip {
+            return Some(Content::Unsupported("Preview skipped for this large file.".into()));
+        }
+        None
+    }
+}
 
 pub struct PdfLockView {
     path: PathBuf,
@@ -1464,7 +2232,7 @@ impl PdfLockView {
             egui::Frame::none()
                 .fill(theme::CARD_FILL)
                 .rounding(egui::Rounding::same(16.0))
-                .stroke(egui::Stroke::new(1.0, Color32::from_white_alpha(22)))
+                .stroke(egui::Stroke::new(1.0_f32, Color32::from_white_alpha(22)))
                 .inner_margin(egui::Margin::same(26.0))
                 .show(ui, |ui| {
                     ui.set_width(CARD_WIDTH);
@@ -1484,7 +2252,7 @@ impl PdfLockView {
                     let field = egui::Frame::none()
                         .fill(Color32::from_rgb(17, 17, 20))
                         .rounding(egui::Rounding::same(8.0))
-                        .stroke(egui::Stroke::new(1.0, Color32::from_white_alpha(30)))
+                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_white_alpha(30)))
                         .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                         .show(ui, |ui| {
                             ui.set_width(CARD_WIDTH - 24.0);
@@ -1499,7 +2267,7 @@ impl PdfLockView {
                         });
                     let edit = field.inner;
                     if edit.has_focus() {
-                        ui.painter().rect_stroke(field.response.rect, 8.0, egui::Stroke::new(1.5, theme::ACCENT));
+                        ui.painter().rect_stroke(field.response.rect, 8.0, egui::Stroke::new(1.5_f32, theme::ACCENT));
                     }
                     if self.focus_pending {
                         edit.request_focus();
@@ -1585,14 +2353,30 @@ pub struct FolderView {
     listing: FolderListing,
     selected: Option<usize>,
     child: Option<Box<Pane>>,
+    /// The file being loaded after a selection change. The previous preview stays on screen until it is ready,
+    /// so changing the selection doesn't blank / flash the whole preview area.
+    pending: Option<Box<Pane>>,
     loading: Option<Receiver<Result<FolderListing, String>>>,
     scroll_to: Option<usize>,
+    /// Scroll offset and visible height of the file list as of the last frame (to scroll only when needed).
+    list_offset: f32,
+    list_height: f32,
     error: Option<String>,
 }
 
 impl FolderView {
     fn new(ctx: &egui::Context, listing: FolderListing) -> Self {
-        let mut view = Self { listing, selected: None, child: None, loading: None, scroll_to: None, error: None };
+        let mut view = Self {
+            listing,
+            selected: None,
+            child: None,
+            pending: None,
+            loading: None,
+            scroll_to: None,
+            list_offset: 0.0,
+            list_height: 0.0,
+            error: None,
+        };
         view.select_first_file(ctx);
         view
     }
@@ -1600,6 +2384,7 @@ impl FolderView {
     fn select_first_file(&mut self, ctx: &egui::Context) {
         self.selected = None;
         self.child = None;
+        self.pending = None;
         if let Some(i) = self.listing.entries.iter().position(|e| !e.is_dir) {
             self.select(ctx, i);
         }
@@ -1608,15 +2393,37 @@ impl FolderView {
     fn select(&mut self, ctx: &egui::Context, i: usize) {
         self.selected = Some(i);
         self.scroll_to = Some(i);
-        // Dropping the old pane also stops any audio/video it was playing.
-        self.child = None;
+        self.pending = None; // a newer choice replaces one that was still loading
         let entry = &self.listing.entries[i];
         if entry.is_dir {
+            self.child = None;
             return;
+        }
+        // Audio / video / 3D must stop right away; everything else stays on screen until the new file is ready.
+        if self.child.as_ref().map_or(true, |c| c.content.must_drop_on_change()) {
+            self.child = None;
         }
         let path = entry.path.clone();
         let job_ctx = ctx.clone();
-        self.child = Some(Box::new(Pane::spawn(ctx, move || load(&path, &job_ctx))));
+        let pane = Box::new(Pane::spawn(ctx, move || load(&path, &job_ctx)));
+        if self.child.is_none() {
+            self.child = Some(pane); // nothing to keep on screen: show it (and its "Loading…") directly
+        } else {
+            self.pending = Some(pane);
+        }
+    }
+
+    /// Swap in the pending pane once it has finished loading.
+    fn promote_pending(&mut self, ctx: &egui::Context) {
+        if let Some(mut pane) = self.pending.take() {
+            pane.poll(ctx);
+            if pane.is_loading() {
+                self.pending = Some(pane);
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            } else {
+                self.child = Some(pane);
+            }
+        }
     }
 
     fn navigate(&mut self, ctx: &egui::Context, dir: PathBuf) {
@@ -1629,6 +2436,7 @@ impl FolderView {
         self.loading = Some(rx);
         self.error = None;
         self.child = None;
+        self.pending = None;
     }
 
     fn step(&self, down: bool) -> Option<usize> {
@@ -1645,6 +2453,7 @@ impl FolderView {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.promote_pending(&ctx);
 
         let arrived = self.loading.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(result) = arrived {
@@ -1701,6 +2510,7 @@ impl FolderView {
             .unwrap_or_else(|| dir_text.clone());
         let entries = &self.listing.entries;
         let dir_selected = selected.map(|i| entries[i].is_dir).unwrap_or(false);
+        let mut list_state = (self.list_offset, self.list_height);
 
         egui::SidePanel::left(ui.id().with("folder_list"))
             .frame(egui::Frame::none().fill(theme::PANEL_FILL).inner_margin(egui::Margin::same(6.0)))
@@ -1729,10 +2539,22 @@ impl FolderView {
 
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                // Only move the list when the selected row is off-screen (and then just far enough), so clicking
+                // a visible row doesn't make the list jump.
                 if let Some(target) = scroll_to {
-                    area = area.vertical_scroll_offset((target as f32 * (theme::ROW_HEIGHT + 2.0) - 120.0).max(0.0));
+                    let row = theme::ROW_HEIGHT + 2.0;
+                    let (top, bottom) = (target as f32 * row, target as f32 * row + theme::ROW_HEIGHT);
+                    if self.list_height > 0.0 {
+                        if top < self.list_offset {
+                            area = area.vertical_scroll_offset((top - 4.0).max(0.0));
+                        } else if bottom > self.list_offset + self.list_height {
+                            area = area.vertical_scroll_offset((bottom - self.list_height + 4.0).max(0.0));
+                        }
+                    } else {
+                        area = area.vertical_scroll_offset((top - 120.0).max(0.0));
+                    }
                 }
-                area.show_rows(ui, theme::ROW_HEIGHT, entries.len(), |ui, range| {
+                let area_output = area.show_rows(ui, theme::ROW_HEIGHT, entries.len(), |ui, range| {
                     for i in range {
                         let entry = &entries[i];
                         let (glyph, size_text) = if entry.is_dir {
@@ -1749,7 +2571,10 @@ impl FolderView {
                         }
                     }
                 });
+                list_state = (area_output.state.offset.y, area_output.inner_rect.height());
             });
+        self.list_offset = list_state.0;
+        self.list_height = list_state.1;
 
         if go_up {
             if let Some(dir) = parent {

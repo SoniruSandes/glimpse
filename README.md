@@ -1,6 +1,4 @@
-# Glimpse (Quick-look) Pre-Release v0.8
-
-![Project Logo](icons/window.png)
+# Glimpse (Quick-look) Pre-Release v0.9
 
 Spacebar file preview, like macOS Quick Look, for **Windows** and **Linux**. A tray icon, no dashboard.
 
@@ -13,6 +11,37 @@ Spacebar file preview, like macOS Quick Look, for **Windows** and **Linux**. A t
 
 Not supported: Windows 7 / 8 (current Rust, WebView2 and the Windows PDF renderer all need Windows 10+),
 macOS. 32-bit Windows would build with the `i686-pc-windows-msvc` target but isn't in CI.
+
+## New in 0.9
+
+- **Find (Ctrl+F):** a small box in the top right corner (like VS Code's), no replace. Works in code and text files,
+  Markdown, HTML source, **PDF**, Word, Excel / CSV and PowerPoint; never in pictures, audio, video or 3D.
+  Enter / Shift+Enter = next / previous, **Aa** = match case, Esc closes the box (a second Esc closes the preview).
+  In a PDF, Linux highlights every word; Windows marks the page that holds the match (its built-in renderer can't
+  give word positions) and can't search password-protected PDFs.
+- **Mini player for audio:** sound files get a small icon in the title bar. It turns the window into a tiny pinned
+  player in the bottom right corner of the screen with just the file name, seek bar, play / pause, mute and volume.
+  The arrows button inside it goes back to the full player.
+- **Audio or video is now decided from the file's tracks:** Glimpse waits until mpv has listed the tracks and looks
+  for a real video track (cover art and still pictures don't count; a frame rate confirms moving pictures). Before,
+  a video could occasionally open in the audio player until you reopened it.
+- **50 code languages** coloured in the file view, each with its own keywords: the 25 before plus Dart, Scala,
+  Groovy, R, MATLAB, Perl, Objective-C, Haskell, Elixir, Julia, Visual Basic, F#, Clojure, Erlang, Zig, Solidity,
+  Fortran, Pascal, Assembly, OCaml, Lisp / Scheme / Racket, GraphQL, Protocol Buffers, Terraform / HCL and CMake;
+  C and C++, and JavaScript and TypeScript, now have separate keyword sets.
+- **Smoother scrolling:** PDF pages reach the graphics card one per frame, and the window keeps drawing for a moment
+  after any scroll input, so a touchpad glide no longer stops half-way.
+- **Folders:** switching files no longer flashes the preview (the old one stays until the next is ready), and the
+  list only scrolls when the chosen row is out of view.
+- **Tray menu:** *Enable on desktop* and *Enable in File Explorer* are separate switches (both on by default),
+  plus *Always pin previews*, **Hide status bar** (only the title bar, a thin border and no data line), *Start at
+  login* and **Add to PATH**.
+- **Taskbar:** a preview only has a taskbar button while it is pinned (Windows).
+- **Portable setup:** on the first start Glimpse adds its own folder to your user PATH (switch it off in the tray
+  menu), so `quicklook "<file>"` works from any new terminal.
+- **Other programs can ask Glimpse for a preview:** `quicklook "C:\path\file.pdf"` hands the file to the running
+  Glimpse (starting it if needed) instead of opening a second copy. Rust apps use the `previewer` crate, Node.js
+  apps the JavaScript client, and any other language a small local protocol (see `doc.md`).
 
 ## New in 0.8
 
@@ -64,7 +93,8 @@ Without libmpv / libpdfium everything else works; those file types show a messag
 - **Linux (GNOME Files):** run `quicklook`; Files calls our previewer when you press Space
   (the same D-Bus interface as GNOME Sushi; if Sushi is installed it owns that name, so remove or stop it).
   Any other file manager: bind `quicklook %f` to a custom action / shortcut. `quicklook <path>` also works on Windows.
-- **Tray menu:** Enabled, **Always pin previews**, Start at login, Quit.
+- **Tray menu:** Enable on desktop, Enable in File Explorer (Linux: one *Enabled* switch), **Always pin previews**,
+  Hide status bar, Start at login, Add to PATH, Quit.
 - **Always pin previews:** previews stay open when you click away, like Quick Look; **Space / Esc / X** close them,
   and Space on a file in the file manager replaces or closes the preview.
 
@@ -78,12 +108,14 @@ Without libmpv / libpdfium everything else works; those file types show a messag
 | PDF | wheel scrolls all pages; page pill or PgUp/PgDn/Left/Right/Home/End; password prompt with recent passwords |
 | Word / PowerPoint | wheel; page pill (Word pages are approximate) |
 | Folders / archives | Up/Down, double-click or Enter to open folders, Backspace = up |
-| Audio / video | Play/Pause, seek bar, Mute, volume; click the picture to play/pause. Enter or K play/pause (Space too in a hand-pinned window), Left/Right 5 s, +/- volume, M mute, Home restart |
+| Audio / video | Play/Pause, seek bar, Mute, volume; click the picture to play/pause. Enter or K play/pause (Space too in a hand-pinned window), Left/Right 5 s, +/- volume, M mute, Home restart. Audio: the title-bar icon opens the **mini player** |
+| Find | **Ctrl+F** in text, code, Markdown, PDF, Word, Excel and PowerPoint: Enter / Shift+Enter or F3 next / previous, Esc closes |
 | HTML | eye = web view (Windows), `</>` = code, arrow = open in browser |
 
 ## Notes
 
-- `.webm` / `.mkv` that contain only audio are shown as audio; cover art doesn't count as video.
+- Audio or video comes from the file's tracks, not its extension: a `.webm` / `.mkv` / `.mp4` with only audio is
+  shown as audio, and cover art doesn't count as video.
 - Video is software-rendered by mpv (same on every platform) with a small read-ahead cache to keep memory low.
 - Remembered PDF passwords: Windows encrypts them with DPAPI; on Linux they're in a mode-0600 file and **not encrypted**
   ("Remember" starts unticked there).

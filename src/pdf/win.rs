@@ -22,15 +22,16 @@ use windows::{
 const RENDER_WIDTH: u32 = 1400;
 const SIZE_CHUNK: u32 = 40;
 
-use super::{PdfError, PdfLoaded, PdfMsg};
+use super::{apply_request, PdfError, PdfHit, PdfLoaded, PdfMsg, PdfReq, SearchJob, MAX_PDF_HITS};
 
 pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<PdfLoaded, PdfError> {
-    let (req_tx, req_rx) = mpsc::channel::<Vec<u32>>();
+    let (req_tx, req_rx) = mpsc::channel::<PdfReq>();
     let (resp_tx, resp_rx) = mpsc::channel::<PdfMsg>();
     let (init_tx, init_rx) = mpsc::channel::<Result<(u32, f32), PdfError>>();
     let password = password.map(str::to_string);
     let path = path.to_path_buf();
     let ctx = ctx.clone();
+    let search_tx = spawn_search_thread(path.clone(), resp_tx.clone(), ctx.clone());
 
     std::thread::spawn(move || {
         unsafe {
@@ -48,18 +49,26 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
         let _ = init_tx.send(Ok((count, first_aspect)));
 
         let mut queue: Vec<u32> = Vec::new();
+        // Text search runs on its own thread (see below), so this worker only passes the requests on.
+        let mut ignored_search: Option<SearchJob> = None;
         let mut next_size = 1u32;
+        let forward = |req: PdfReq, queue: &mut Vec<u32>, ignored: &mut Option<SearchJob>| match req {
+            PdfReq::Search { id, query, case } => {
+                let _ = search_tx.send((id, query, case));
+            }
+            other => apply_request(other, queue, ignored),
+        };
         loop {
             let idle_work = next_size < count;
             if queue.is_empty() && !idle_work {
                 match req_rx.recv() {
-                    Ok(list) => queue = list,
+                    Ok(req) => forward(req, &mut queue, &mut ignored_search),
                     Err(_) => return,
                 }
             }
             loop {
                 match req_rx.try_recv() {
-                    Ok(list) => queue = list, // newest request wins
+                    Ok(req) => forward(req, &mut queue, &mut ignored_search), // newest request wins
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return,
                 }
@@ -90,6 +99,76 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
         return Err(PdfError::Other("PDF has no pages".into()));
     }
     Ok(PdfLoaded { page_count, first_aspect, req_tx, resp_rx })
+}
+
+/// Windows.Data.Pdf can only draw pages, it cannot read their text. So text search uses a small pure-Rust text
+/// extractor on its own thread (the pages keep rendering meanwhile). It knows which page a match is on, not where on
+/// the page, so a match is shown as a marker beside the page rather than a highlighted word.
+/// Password-protected PDFs can't be searched on Windows (the extractor can't open them).
+fn spawn_search_thread(
+    path: std::path::PathBuf,
+    resp_tx: mpsc::Sender<PdfMsg>,
+    ctx: egui::Context,
+) -> mpsc::Sender<(u64, String, bool)> {
+    let (tx, rx) = mpsc::channel::<(u64, String, bool)>();
+    std::thread::spawn(move || {
+        let mut pages: Option<Vec<String>> = None;
+        let mut pending: Option<(u64, String, bool)> = None;
+        loop {
+            let (mut id, mut query, mut case) = match pending.take() {
+                Some(p) => p,
+                None => match rx.recv() {
+                    Ok(p) => p,
+                    Err(_) => return,
+                },
+            };
+            while let Ok(newer) = rx.try_recv() {
+                (id, query, case) = newer; // newest request wins
+            }
+            let Some(needle) = crate::find::Needle::new(&query, case) else { continue };
+            let texts = pages.get_or_insert_with(|| {
+                // First search in this document: read the text of every page (can take a while for long files).
+                let extracted = std::fs::read(&path).ok().and_then(|bytes| {
+                    std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem_by_pages(&bytes).ok()).ok().flatten()
+                });
+                extracted.unwrap_or_default()
+            });
+
+            let mut batch: Vec<PdfHit> = Vec::new();
+            let mut total = 0usize;
+            let mut interrupted = false;
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for (index, text) in texts.iter().enumerate() {
+                ranges.clear();
+                crate::find::find_in(text, &needle, &mut ranges);
+                for _ in 0..ranges.len() {
+                    batch.push(PdfHit { page: index as u32, rects: Vec::new() });
+                    total += 1;
+                }
+                if total >= MAX_PDF_HITS {
+                    break;
+                }
+                if index % 25 == 24 {
+                    if resp_tx.send(PdfMsg::Hits { id, hits: std::mem::take(&mut batch), done: false }).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                    if let Ok(newer) = rx.try_recv() {
+                        pending = Some(newer); // abandon this search, start the newer one
+                        interrupted = true;
+                        break;
+                    }
+                }
+            }
+            if !interrupted {
+                if resp_tx.send(PdfMsg::Hits { id, hits: batch, done: true }).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        }
+    });
+    tx
 }
 
 fn werr(e: windows::core::Error) -> String {

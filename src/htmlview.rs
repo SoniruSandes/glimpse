@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Color32, RichText, Sense};
 
 use crate::{
-    content::{text_ui, Chip},
+    content::{text_ui, Chip, TextFind},
     icons, theme,
 };
 
@@ -136,11 +136,18 @@ pub struct HtmlView {
     /// The web view takes a moment to start and blocks the window while it does:
     /// draw a "Starting…" frame first so the window doesn't just look frozen.
     starting_frames: u8,
+    /// Find (Ctrl+F) in the code view.
+    find: TextFind,
 }
 
 impl HtmlView {
     pub fn new(path: PathBuf, lines: Vec<String>, truncated: bool, hl: crate::content::Colors) -> Self {
-        Self { path, lines, truncated, hl, web_mode: false, web: None, error: None, starting_frames: 0 }
+        Self { path, lines, truncated, hl, web_mode: false, web: None, error: None, starting_frames: 0, find: TextFind::default() }
+    }
+
+    /// The Find box is open (Esc then closes it instead of the window).
+    pub fn find_open(&self) -> bool {
+        !self.web_mode && self.find.is_open()
     }
 
     pub fn chips(&self) -> Vec<Chip> {
@@ -180,7 +187,7 @@ impl HtmlView {
             if let Some(web) = self.web.as_mut() {
                 web.hide();
             }
-            text_ui(ui, &self.lines, self.hl.as_deref());
+            text_ui(ui, &self.lines, self.hl.as_deref(), &mut self.find);
             return;
         }
 

@@ -1,8 +1,8 @@
 [package]
 name = "quicklook"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
-description = "Quick File preview (Peek-View) for Windows and Linux"
+description = "Quick File previewer (Peek-View) for Windows and Linux"
 
 [[bin]]
 name = "quicklook"
@@ -15,6 +15,8 @@ default = ["rar"]
 rar = ["dep:unrar"]
 
 [dependencies]
+
+previewer = "0.1"
 tray-icon = "0.19"
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 egui_extras = { version = "0.29", default-features = false }
@@ -30,9 +32,14 @@ resvg = "0.45"
 open = "5"
 pelite = "0.10"
 pulldown-cmark = { version = "0.13", default-features = false }
-# 3D models: OBJ via tobj, glTF/GLB via gltf (base-colour textures only, no C code). STL and PLY have small built-in parsers.
+# 3D models: OBJ via tobj, glTF/GLB via gltf (base-colour textures only, no C code). STL, PLY, FBX and Blender .blend have
+# small built-in parsers (src/model/).
 tobj = "4"
 gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names"] }
+# FBX zlib arrays and gzip-compressed .blend files. Already in the build through `zip`, so no extra code is compiled.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Zstandard-compressed .blend files (Blender 3.0+ "Compress"). Pure Rust, no C compiler needed.
+ruzstd = "0.8"
 # Optional texture picker for 3D models (native file / folder dialog). Linux uses the desktop portal (no GTK needed).
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 
@@ -65,6 +72,8 @@ windows = { version = "=0.58.0", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 winreg = "0.52"
+# Text search in PDFs (Ctrl+F): Windows.Data.Pdf only draws pages, so the text is read by this pure-Rust extractor.
+pdf-extract = "0.7"
 wry = "0.55"
 raw-window-handle = "0.6"
 

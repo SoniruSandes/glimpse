@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{self, vec2, Align2, Color32, CursorIcon, FontId, Margin, RichText, Sense, Stroke};
+use eframe::egui::{self, vec2, Align2, Color32, CursorIcon, FontId, Margin, RichText, Sense, Stroke, Vec2};
 
 use crate::{
     appinfo,
@@ -25,10 +25,15 @@ pub struct Options {
     pub always_pin: bool,
     /// The file was reached through a .lnk shortcut: show where it really is.
     pub via_shortcut: bool,
+    /// Tray setting "Hide status bar": no data line under the content, only the title bar above.
+    pub hide_status_bar: bool,
 }
 
 pub fn run(mut options: Options) {
     window::set_sticky(options.always_pin);
+    // Started by hand (not by the tray)? Still honour the tray setting.
+    crate::settings::load();
+    options.hide_status_bar |= crate::settings::hide_status_bar();
 
     // A .lnk opened directly previews what it points to.
     let is_lnk = options.path.extension().map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false);
@@ -91,6 +96,12 @@ struct PreviewApp {
     was_modal: bool,
     modal_until: Option<Instant>,
     applied_hint: Option<(u8, i32, i32)>,
+    hide_status_bar: bool,
+    /// Taskbar button: only a pinned window has one. `None` until it has been applied.
+    taskbar_shown: Option<bool>,
+    frames: u32,
+    /// When the touchpad / wheel last moved the content (keeps frames coming until the glide has ended).
+    last_scroll: Option<Instant>,
     #[cfg(windows)]
     corners_done: bool,
 }
@@ -139,6 +150,10 @@ impl PreviewApp {
             was_modal: false,
             modal_until: None,
             applied_hint: None,
+            hide_status_bar: options.hide_status_bar,
+            taskbar_shown: None,
+            frames: 0,
+            last_scroll: None,
             #[cfg(windows)]
             corners_done: false,
         }
@@ -166,6 +181,7 @@ impl PreviewApp {
         let Some(hint) = self.pane.content.window_hint() else { return };
         let key = match hint {
             WindowHint::Audio => (0u8, 0, 0),
+            WindowHint::Mini => (2u8, 0, 0),
             WindowHint::Video { w, h } => (1u8, w as i32, h as i32),
         };
         if self.applied_hint == Some(key) || maximized {
@@ -176,9 +192,11 @@ impl PreviewApp {
         let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
         let size = match hint {
             WindowHint::Audio => vec2(630.0, 380.0),
+            WindowHint::Mini => vec2(400.0, 126.0),
             WindowHint::Video { w, h } => {
                 // The window around the picture: 10 px margins, title bar, status bar.
-                let chrome = vec2(20.0, 44.0 + 38.0 + 20.0);
+                let bottom = if self.hide_status_bar { 0.0 } else { 38.0 };
+                let chrome = vec2(20.0, 44.0 + bottom + 20.0);
                 let room = vec2(monitor.x * 0.85 - chrome.x, monitor.y * 0.85 - chrome.y);
                 let fit = (room.x / w).min(room.y / h);
                 let scale = fit.min(1.0).max((640.0 / w).min(fit)); // up to native size, at least ~640 wide
@@ -186,10 +204,26 @@ impl PreviewApp {
             }
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-            ((monitor.x - size.x) / 2.0).max(0.0),
-            ((monitor.y - size.y) / 2.0).max(0.0),
-        )));
+        let position = match hint {
+            // The mini player sits in the bottom right corner, just above the taskbar.
+            WindowHint::Mini => {
+                let ppp = ctx.pixels_per_point();
+                let (right, bottom) = window::work_area()
+                    .map(|(_, _, r, b)| (r as f32 / ppp, b as f32 / ppp))
+                    .unwrap_or((monitor.x, monitor.y - 48.0));
+                egui::pos2((right - size.x - 14.0).max(0.0), (bottom - size.y - 14.0).max(0.0))
+            }
+            _ => egui::pos2(((monitor.x - size.x) / 2.0).max(0.0), ((monitor.y - size.y) / 2.0).max(0.0)),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+    }
+
+    /// The small player for a sound file: pinned (so it stays), tiny, bottom right of the screen.
+    fn enter_mini(&mut self, ctx: &egui::Context) {
+        self.pane.content.set_mini(true);
+        if !self.pinned {
+            self.toggle_pin(ctx);
+        }
     }
 
     fn title_bar(&mut self, ctx: &egui::Context, maximized: bool) {
@@ -199,7 +233,8 @@ impl PreviewApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    let buttons = if self.pinned { 4.0 } else { 2.0 };
+                    let audio = self.pane.content.is_audio();
+                    let buttons = if self.pinned { 4.0 } else { 2.0 } + if audio { 1.0 } else { 0.0 };
                     let drag_width = (ui.available_width() - buttons * 36.0 - 6.0).max(10.0);
                     let (rect, response) = ui.allocate_exact_size(vec2(drag_width, 32.0), Sense::click_and_drag());
                     ui.painter().text(
@@ -223,6 +258,9 @@ impl PreviewApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                     }
 
+                    if audio && theme::icon_button(ui, icons::ARROW_SQUARE_IN, "Mini player", false, true).clicked() {
+                        self.enter_mini(ctx);
+                    }
                     let pin_tip = if self.pinned { "Unpin (P)" } else { "Pin window (P)" };
                     if theme::icon_button(ui, icons::PUSH_PIN, pin_tip, self.pinned, true).clicked() {
                         self.toggle_pin(ctx);
@@ -312,6 +350,27 @@ impl eframe::App for PreviewApp {
             window::fast_exit();
         }
 
+        // Taskbar button only while pinned. The shell creates the button when the window is first shown, so the
+        // call is repeated a few times early on, and again whenever the pin state changes.
+        self.frames = self.frames.saturating_add(1);
+        if self.taskbar_shown != Some(self.pinned) || matches!(self.frames, 3 | 10 | 30) {
+            window::set_taskbar(self.pinned);
+            if window::window_hwnd_known() {
+                self.taskbar_shown = Some(self.pinned);
+            }
+        }
+
+        // Touchpad / wheel scrolling: egui spreads a scroll over several frames, but only asks for the next frame
+        // while it still sees movement. A gesture that pauses between two touchpad events could stop the glide
+        // half-way ("stuck until I scroll again"). Keep frames coming for a moment after any scroll input.
+        let scrolling = ctx.input(|i| i.raw_scroll_delta != Vec2::ZERO || i.smooth_scroll_delta != Vec2::ZERO);
+        if scrolling {
+            self.last_scroll = Some(Instant::now());
+        }
+        if self.last_scroll.map_or(false, |t| t.elapsed() < Duration::from_millis(400)) {
+            ctx.request_repaint();
+        }
+
         if !self.asked_focus {
             self.asked_focus = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -354,6 +413,7 @@ impl eframe::App for PreviewApp {
         // Not while typing: Esc first leaves a text box (password, find) and only then closes the window.
         let close_key = (!self.pinned || self.always_pin)
             && !typing
+            && !self.pane.content.find_open() // Esc closes the Find box first, not the window
             && ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Space));
         if lost_focus || close_key {
             window::fast_exit();
@@ -373,17 +433,31 @@ impl eframe::App for PreviewApp {
 
         let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
         self.apply_window_hint(ctx, maximized);
-        self.title_bar(ctx, maximized);
-        if !self.pane.content.hides_status_bar() {
+        // The mini player has no title or status bar of its own: it draws its own small bar.
+        let mini = self.pane.content.is_mini();
+        if !mini {
+            self.title_bar(ctx, maximized);
+        }
+        let show_status = !mini && !self.hide_status_bar && !self.pane.content.hides_status_bar();
+        if show_status {
             self.status_bar(ctx);
         }
+        // Without the status bar the content gets a thin bezel (about 1% of the window) all round.
+        let margin = if mini {
+            0.0
+        } else if self.hide_status_bar {
+            let r = ctx.screen_rect();
+            (r.width().min(r.height()) * 0.01).clamp(3.0, 10.0)
+        } else {
+            10.0
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(theme::PANEL_FILL).inner_margin(Margin::same(10.0)))
+            .frame(egui::Frame::none().fill(theme::PANEL_FILL).inner_margin(Margin::same(margin)))
             .show(ctx, |ui| self.pane.ui(ui));
 
         // Thin window outline, and (pinned) invisible resize handles around the edges.
         ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("window_border")))
-            .rect_stroke(ctx.screen_rect().shrink(0.5), 0.0, Stroke::new(1.0, Color32::from_white_alpha(38)));
+            .rect_stroke(ctx.screen_rect().shrink(0.5), 0.0, Stroke::new(1.0_f32, Color32::from_white_alpha(38)));
         if self.pinned && !maximized {
             resize_handles(ctx);
         }
