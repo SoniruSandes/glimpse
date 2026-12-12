@@ -51,7 +51,15 @@ pub fn run(mut options: Options) {
         .extension()
         .map(|e| appinfo::APP_EXTS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
         .unwrap_or(false);
-    let (size, min_size) = if is_app { (appinfo::WINDOW_SIZE, [420.0, 240.0]) } else { ([1100.0, 720.0], [520.0, 360.0]) };
+    // A folder opens as a small card (like macOS Quick Look) unless the tray says "straight into the folder view".
+    let is_folder_card = (options.path.is_dir() || crate::archive::card_kind(&options.path).is_some()) && !crate::settings::direct_folder();
+    let (size, min_size) = if is_app {
+        (appinfo::WINDOW_SIZE, [420.0, 240.0])
+    } else if is_folder_card {
+        ([480.0, 420.0], [360.0, 320.0])
+    } else {
+        ([1100.0, 720.0], [520.0, 360.0])
+    };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(size)
@@ -90,6 +98,13 @@ struct PreviewApp {
     always_pin: bool,
     pane: Pane,
     pinned: bool,
+    /// "Stays on Top" (title-bar right-click menu, pinned windows only): this window only, never saved.
+    stay_on_top: bool,
+    /// Full screen (videos only): F11 or the status bar button. Entering it pins the window.
+    fullscreen: bool,
+    fs_hint_until: Option<Instant>,
+    /// The keep-awake request is currently on.
+    awake: bool,
     had_focus: bool,
     asked_focus: bool,
     /// A file dialog (3D texture picker) was open: don't close on lost focus while it is, or just after.
@@ -97,6 +112,9 @@ struct PreviewApp {
     modal_until: Option<Instant>,
     applied_hint: Option<(u8, i32, i32)>,
     hide_status_bar: bool,
+    /// "Open with Photoshop 2026": the program and its name, when the file is a Photoshop document and one is installed.
+    open_with: Option<(PathBuf, String)>,
+    file_path: PathBuf,
     /// Taskbar button: only a pinned window has one. `None` until it has been applied.
     taskbar_shown: Option<bool>,
     frames: u32,
@@ -116,7 +134,11 @@ fn type_label_of(name: &str) -> String {
 
 impl PreviewApp {
     fn new(cc: &eframe::CreationContext<'_>, options: Options) -> Self {
-        theme::install(&cc.egui_ctx);
+        // CJK fonts cost tens of MB: for plain text they load only if the text has CJK characters (see load_text);
+        // every other kind of file (and a CJK file name) loads them in the background right away, as before.
+        let eager_fonts = !theme::is_plain_text_path(&options.path)
+            || theme::needs_cjk(&options.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        theme::install(&cc.egui_ctx, eager_fonts);
         // Ctrl +/- would scale the whole UI; we use those keys for image zoom instead.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
@@ -136,6 +158,8 @@ impl PreviewApp {
             window::set_pinned(true, false);
         }
 
+        let open_with = crate::openwith::for_file(&path);
+        let file_path = path.clone();
         let ctx = cc.egui_ctx.clone();
         let pane = Pane::spawn(&cc.egui_ctx, move || content::load_top(&path, &ctx));
 
@@ -145,12 +169,18 @@ impl PreviewApp {
             always_pin: options.always_pin,
             pane,
             pinned: options.always_pin,
+            stay_on_top: false,
+            fullscreen: false,
+            fs_hint_until: None,
+            awake: false,
             had_focus: false,
             asked_focus: false,
             was_modal: false,
             modal_until: None,
             applied_hint: None,
             hide_status_bar: options.hide_status_bar,
+            open_with,
+            file_path,
             taskbar_shown: None,
             frames: 0,
             last_scroll: None,
@@ -162,17 +192,40 @@ impl PreviewApp {
     /// Pinned: not always-on-top, stays open when you click away, resizable.
     fn toggle_pin(&mut self, ctx: &egui::Context) {
         self.pinned = !self.pinned;
+        // Unpinning goes back to the normal always-on-top preview, so "Stays on Top" is over.
+        if !self.pinned {
+            self.stay_on_top = false;
+        }
         // A hand-pinned window is left alone when the next preview opens; an "always pin" one is replaced.
         window::set_pinned(self.pinned, !self.always_pin);
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.pinned {
-            egui::WindowLevel::Normal
-        } else {
-            egui::WindowLevel::AlwaysOnTop
-        }));
+        self.apply_window_level(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(if self.pinned {
             self.info.title.clone()
         } else {
             "Quick Look".to_string()
+        }));
+    }
+
+    /// Full screen for a video. Entering it pins the window (it must not close when it loses focus).
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        if on == self.fullscreen {
+            return;
+        }
+        if on && !self.pinned {
+            self.toggle_pin(ctx);
+        }
+        self.fullscreen = on;
+        self.fs_hint_until = on.then(|| Instant::now() + Duration::from_millis(3000));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    /// Always on top while unpinned (a normal preview) or while a pinned window has "Stays on Top" ticked.
+    fn apply_window_level(&self, ctx: &egui::Context) {
+        let on_top = !self.pinned || self.stay_on_top;
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
         }));
     }
 
@@ -182,7 +235,9 @@ impl PreviewApp {
         let key = match hint {
             WindowHint::Audio => (0u8, 0, 0),
             WindowHint::Mini => (2u8, 0, 0),
-            WindowHint::Video { w, h } => (1u8, w as i32, h as i32),
+            WindowHint::Video { w, h, .. } => (1u8, w as i32, h as i32),
+            WindowHint::FolderCard => (3u8, 0, 0),
+            WindowHint::Browser => (4u8, 0, 0),
         };
         if self.applied_hint == Some(key) || maximized {
             return;
@@ -191,12 +246,18 @@ impl PreviewApp {
 
         let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
         let size = match hint {
-            WindowHint::Audio => vec2(630.0, 380.0),
+            // Title bar + cover (150) + controls, plus the status bar when there is one: no empty band at the bottom.
+            WindowHint::Audio => {
+                let status = if self.hide_status_bar || self.pane.content.hides_status_bar() { 0.0 } else { 38.0 };
+                vec2(630.0, 314.0 + status)
+            }
             WindowHint::Mini => vec2(400.0, 126.0),
-            WindowHint::Video { w, h } => {
+            WindowHint::FolderCard => vec2(480.0, 420.0),
+            WindowHint::Browser => vec2(1100.0, 720.0).min(monitor * 0.92),
+            WindowHint::Video { w, h, extra_w } => {
                 // The window around the picture: 10 px margins, title bar, status bar.
                 let bottom = if self.hide_status_bar { 0.0 } else { 38.0 };
-                let chrome = vec2(20.0, 44.0 + bottom + 20.0);
+                let chrome = vec2(20.0 + extra_w, 44.0 + bottom + 20.0);
                 let room = vec2(monitor.x * 0.85 - chrome.x, monitor.y * 0.85 - chrome.y);
                 let fit = (room.x / w).min(room.y / h);
                 let scale = fit.min(1.0).max((640.0 / w).min(fit)); // up to native size, at least ~640 wide
@@ -234,8 +295,19 @@ impl PreviewApp {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let audio = self.pane.content.is_audio();
-                    let buttons = if self.pinned { 4.0 } else { 2.0 } + if audio { 1.0 } else { 0.0 };
-                    let drag_width = (ui.available_width() - buttons * 36.0 - 6.0).max(10.0);
+                    let inspector = self.pane.content.inspector();
+                    let pdf_thumbs = self.pane.content.pdf_thumbs();
+                    let can_export = self.pane.content.can_export();
+                    let export_width = if can_export { 86.0 } else { 0.0 };
+                    let buttons = if self.pinned { 4.0 } else { 2.0 }
+                        + if audio { 1.0 } else { 0.0 }
+                        - if audio && self.pinned { 1.0 } else { 0.0 }
+                        + if inspector.is_some() { 1.0 } else { 0.0 }
+                        + if pdf_thumbs.is_some() { 1.0 } else { 0.0 };
+                    // "Open with Photoshop 2026" is a text button: about 7 px per letter plus padding.
+                    let open_label = self.open_with.as_ref().map(|(_, name)| format!("Open with {name}"));
+                    let open_width = open_label.as_ref().map_or(0.0, |l| l.chars().count() as f32 * 6.6 + 22.0);
+                    let drag_width = (ui.available_width() - buttons * 36.0 - export_width - open_width - if open_width > 0.0 { 10.0 } else { 0.0 } - 6.0).max(10.0);
                     let (rect, response) = ui.allocate_exact_size(vec2(drag_width, 32.0), Sense::click_and_drag());
                     ui.painter().text(
                         rect.left_center() + vec2(6.0, 0.0),
@@ -244,20 +316,66 @@ impl PreviewApp {
                         FontId::new(20.0, theme::icon_family()),
                         Color32::from_gray(185),
                     );
+                    let shown_title = theme::word_fit(ui, &self.info.title, FontId::proportional(15.0), (rect.width() - 48.0).max(20.0), 1);
                     ui.painter().with_clip_rect(rect).text(
                         rect.left_center() + vec2(36.0, 0.0),
                         Align2::LEFT_CENTER,
-                        &self.info.title,
+                        &shown_title,
                         FontId::proportional(15.0),
                         Color32::from_gray(235),
                     );
                     if response.drag_started() && !maximized {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
-                    if response.double_clicked() && self.pinned {
+                    if response.double_clicked() && self.pinned && !audio {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                     }
+                    // Right-click on the title bar of a pinned window: keep it above all other windows (e.g. a
+                    // tutorial video to follow along). Only for this window; closing it forgets the choice.
+                    if self.pinned {
+                        let mut top = self.stay_on_top;
+                        response.context_menu(|ui| {
+                            if ui.checkbox(&mut top, "Stays on Top").clicked() {
+                                ui.close_menu();
+                            }
+                        });
+                        if top != self.stay_on_top {
+                            self.stay_on_top = top;
+                            self.apply_window_level(ctx);
+                        }
+                    }
 
+                    if let Some(label) = &open_label {
+                        let button = egui::Button::new(RichText::new(label).size(13.0).color(Color32::from_gray(235)))
+                            .rounding(6.0)
+                            .min_size(vec2(open_width - 6.0, 26.0));
+                        if ui.add(button).on_hover_text("Open this file in the program and close the preview").clicked() {
+                            if let Some((exe, _)) = &self.open_with {
+                                if std::process::Command::new(exe).arg(&self.file_path).spawn().is_ok() {
+                                    window::fast_exit();
+                                }
+                            }
+                        }
+                    }
+                    if open_label.is_some() {
+                        ui.add_space(10.0); // a gap between the button and the icons next to it
+                    }
+                    if can_export {
+                        if ui.add(egui::Button::new(RichText::new("Export as").size(13.0).color(Color32::from_gray(235))).rounding(6.0).min_size(vec2(78.0, 26.0))).on_hover_text("Export the whole picture as PNG (as shown now: layers you switched off stay hidden). Nothing is saved to the file").clicked() {
+                            self.pane.content.open_export(ctx);
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if let Some(open) = pdf_thumbs {
+                        if theme::icon_button(ui, icons::LIST, "Page thumbnails (T)", open, true).clicked() {
+                            self.pane.content.toggle_pdf_thumbs();
+                        }
+                    }
+                    if let Some(open) = inspector {
+                        if theme::icon_button(ui, icons::LIST_BULLETS, "Show / hide the Inspector (L)", open, true).clicked() {
+                            self.pane.content.toggle_inspector();
+                        }
+                    }
                     if audio && theme::icon_button(ui, icons::ARROW_SQUARE_IN, "Mini player", false, true).clicked() {
                         self.enter_mini(ctx);
                     }
@@ -269,13 +387,16 @@ impl PreviewApp {
                         if theme::icon_button(ui, icons::MINUS, "Minimise", false, true).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        let (glyph, tip) = if maximized {
-                            (icons::COPY_SIMPLE, "Restore")
-                        } else {
-                            (icons::SQUARE, "Maximise")
-                        };
-                        if theme::icon_button(ui, glyph, tip, false, true).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                        // A sound player has nothing to gain from a big window: no maximise button.
+                        if !audio {
+                            let (glyph, tip) = if maximized {
+                                (icons::COPY_SIMPLE, "Restore")
+                            } else {
+                                (icons::SQUARE, "Maximise")
+                            };
+                            if theme::icon_button(ui, glyph, tip, false, true).clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                            }
                         }
                     }
                     if theme::icon_button(ui, icons::X, "Close", false, true).clicked() {
@@ -297,6 +418,31 @@ impl PreviewApp {
                     // Everything else fills the space that is left, on the left.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.pane.content.footer_ui(ui);
+                    if self.pane.content.is_video() {
+                        use egui::text::{LayoutJob, TextFormat};
+                        let gray = Color32::from_gray(215);
+                        let mut job = LayoutJob::default();
+                        job.append(icons::ARROWS_OUT, 0.0, TextFormat {
+                            font_id: FontId::new(16.0, theme::icon_family()),
+                            color: gray,
+                            valign: egui::Align::Center,
+                            ..Default::default()
+                        });
+                        job.append("  Full screen", 0.0, TextFormat {
+                            font_id: FontId::proportional(13.5),
+                            color: gray,
+                            valign: egui::Align::Center,
+                            ..Default::default()
+                        });
+                        let button = egui::Button::new(job).fill(Color32::from_white_alpha(10));
+                        if ui.add(button).on_hover_text("Full screen (F11)").clicked() {
+                            self.set_fullscreen(ui.ctx(), true);
+                        }
+                        // Audio track and subtitle menus (left of the Full screen button).
+                        if let Some(media) = self.pane.content.media_mut() {
+                            media.track_buttons(ui);
+                        }
+                    }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(RichText::new(&self.info.type_label).size(13.5).strong().color(Color32::from_gray(230)));
@@ -349,6 +495,16 @@ impl eframe::App for PreviewApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             window::fast_exit();
         }
+        // The graphics card's texture limit is the one cap "No memory limit" can't lift (see limits.rs).
+        crate::limits::set_gpu_max_side(ctx.input(|i| i.max_texture_side) as u32);
+
+        // A pinned window that is playing a video keeps the screen on and the computer awake (like a video player
+        // or a meeting app); released when paused, ended, unpinned or closed.
+        let awake = self.pinned && self.pane.content.playing_video();
+        if awake != self.awake {
+            self.awake = awake;
+            window::keep_awake(awake);
+        }
 
         // Taskbar button only while pinned. The shell creates the button when the window is first shown, so the
         // call is repeated a few times early on, and again whenever the pin state changes.
@@ -377,6 +533,16 @@ impl eframe::App for PreviewApp {
         }
 
         let typing = ctx.wants_keyboard_input(); // e.g. the PDF password box
+        // Full screen (videos): F11 toggles, Esc leaves it. `fs_before` keeps that Esc from also closing the window.
+        let fs_before = self.fullscreen;
+        let is_video = self.pane.content.is_video();
+        if self.fullscreen && !is_video {
+            self.set_fullscreen(ctx, false);
+        } else if is_video && !typing && ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.set_fullscreen(ctx, !self.fullscreen);
+        } else if self.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.set_fullscreen(ctx, false);
+        }
         if !typing && ctx.input(|i| i.key_pressed(egui::Key::P)) {
             self.toggle_pin(ctx);
         }
@@ -396,7 +562,7 @@ impl eframe::App for PreviewApp {
         }
         if modal != self.was_modal {
             self.was_modal = modal;
-            if !self.pinned {
+            if !self.pinned || self.stay_on_top {
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if modal {
                     egui::WindowLevel::Normal
                 } else {
@@ -413,6 +579,7 @@ impl eframe::App for PreviewApp {
         // Not while typing: Esc first leaves a text box (password, find) and only then closes the window.
         let close_key = (!self.pinned || self.always_pin)
             && !typing
+            && !fs_before
             && !self.pane.content.find_open() // Esc closes the Find box first, not the window
             && ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Space));
         if lost_focus || close_key {
@@ -432,18 +599,18 @@ impl eframe::App for PreviewApp {
         }
 
         let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
-        self.apply_window_hint(ctx, maximized);
+        self.apply_window_hint(ctx, maximized || self.fullscreen);
         // The mini player has no title or status bar of its own: it draws its own small bar.
         let mini = self.pane.content.is_mini();
-        if !mini {
+        if !mini && !self.fullscreen && !self.pane.content.is_folder_card() {
             self.title_bar(ctx, maximized);
         }
-        let show_status = !mini && !self.hide_status_bar && !self.pane.content.hides_status_bar();
+        let show_status = !mini && !self.fullscreen && !self.hide_status_bar && !self.pane.content.hides_status_bar();
         if show_status {
             self.status_bar(ctx);
         }
         // Without the status bar the content gets a thin bezel (about 1% of the window) all round.
-        let margin = if mini {
+        let margin = if mini || self.fullscreen {
             0.0
         } else if self.hide_status_bar {
             let r = ctx.screen_rect();
@@ -458,8 +625,24 @@ impl eframe::App for PreviewApp {
         // Thin window outline, and (pinned) invisible resize handles around the edges.
         ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("window_border")))
             .rect_stroke(ctx.screen_rect().shrink(0.5), 0.0, Stroke::new(1.0_f32, Color32::from_white_alpha(38)));
-        if self.pinned && !maximized {
+        if self.pinned && !maximized && !self.fullscreen {
             resize_handles(ctx);
+        }
+        // A short reminder after entering full screen.
+        if self.fullscreen {
+            if let Some(until) = self.fs_hint_until {
+                if Instant::now() < until {
+                    let top = ctx.screen_rect().center_top() + vec2(0.0, 28.0);
+                    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("fs_hint")));
+                    let galley = painter.layout_no_wrap("Press Esc or F11 to exit full screen".to_string(), FontId::proportional(15.0), Color32::WHITE);
+                    let rect = egui::Rect::from_center_size(top, galley.size() + vec2(28.0, 16.0));
+                    painter.rect_filled(rect, 8.0, Color32::from_black_alpha(190));
+                    painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                } else {
+                    self.fs_hint_until = None;
+                }
+            }
         }
     }
 }

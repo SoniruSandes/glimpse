@@ -186,7 +186,7 @@ impl<'a> Binary<'a> {
                 return Err("Corrupt FBX file (bad node size)".into());
             }
             self.nodes += 1;
-            if self.nodes > MAX_NODES {
+            if self.nodes > crate::limits::count(MAX_NODES) {
                 return Err("This FBX file has too many nodes".into());
             }
             let name = String::from_utf8_lossy(&d[name_start..props_start]).into_owned();
@@ -237,7 +237,11 @@ impl<'a> Binary<'a> {
                     let enc = le32(take(d, &mut p, 4)?);
                     let clen = le32(take(d, &mut p, 4)?) as usize;
                     let raw = take(d, &mut p, clen)?;
-                    let want = alen.checked_mul(esz).filter(|&n| n <= MAX_UNPACKED).ok_or("FBX array is too large")?;
+                    let want = if crate::limits::unlimited() {
+                        alen.checked_mul(esz).ok_or("FBX array is too large")?
+                    } else {
+                        alen.checked_mul(esz).filter(|&n| n <= MAX_UNPACKED).ok_or("FBX array is too large")?
+                    };
                     let bytes: Cow<[u8]> = if enc == 1 {
                         let mut out = Vec::with_capacity(want);
                         flate2::read::ZlibDecoder::new(raw)
@@ -406,7 +410,7 @@ impl<'a> Ascii<'a> {
             }
             self.i += 1;
             self.nodes += 1;
-            if self.nodes > MAX_NODES {
+            if self.nodes > crate::limits::count(MAX_NODES) {
                 return Err("This FBX file has too many nodes".into());
             }
             let props = self.values();

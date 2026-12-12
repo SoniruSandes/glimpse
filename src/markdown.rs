@@ -6,7 +6,10 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    io::Read,
     path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
 };
 
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke};
@@ -26,6 +29,10 @@ const BASE: f32 = 15.0;
 const MAX_IMAGES: usize = 24;
 const MAX_IMAGE_SIDE: u32 = 1600;
 const MAX_DEPTH: u32 = 40;
+/// Pictures fetched from the web (README logos, badges): how many, how big, how long to wait.
+const MAX_WEB_IMAGES: usize = 24;
+const WEB_IMAGE_MAX_BYTES: u64 = 12 << 20;
+const WEB_TIMEOUT: Duration = Duration::from_secs(10);
 
 const BG: Color32 = Color32::from_rgb(13, 17, 23);
 const TEXT: Color32 = Color32::from_rgb(230, 237, 243);
@@ -55,6 +62,8 @@ pub struct Span {
     pub br: bool,
     /// Small raised text (footnote references).
     pub sup: bool,
+    /// A picture at the start of a heading (README logo): the key of its image. Drawn left of the title text.
+    pub icon: Option<String>,
 }
 
 impl Span {
@@ -133,6 +142,8 @@ pub struct MdDoc {
     pub blocks: Vec<MdBlock>,
     /// Decoded local images, by the path written in the markdown.
     pub images: HashMap<String, egui::ColorImage>,
+    /// Pictures on the web (http / https) to fetch in the background once the view exists.
+    pub remote: Vec<String>,
 }
 
 // ------------------------------------------------------------------------------------------
@@ -152,6 +163,7 @@ struct Builder<'a> {
     /// Images found in the current paragraph; they are shown right after it.
     pending: Vec<(String, String, Option<String>)>,
     images: HashMap<String, egui::ColorImage>,
+    remote: Vec<String>,
     in_comment: bool,
     depth: u32,
     footnotes: Vec<(String, Vec<MdBlock>)>,
@@ -177,6 +189,7 @@ pub fn parse(text: &str, path: &Path) -> MdDoc {
         links: Vec::new(),
         pending: Vec::new(),
         images: HashMap::new(),
+        remote: Vec::new(),
         in_comment: false,
         depth: 0,
         footnotes: Vec::new(),
@@ -186,7 +199,7 @@ pub fn parse(text: &str, path: &Path) -> MdDoc {
     };
     let mut blocks = builder.blocks();
     builder.append_footnotes(&mut blocks);
-    MdDoc { blocks, images: builder.images }
+    MdDoc { blocks, images: builder.images, remote: builder.remote }
 }
 
 fn is_inline_start(tag: &Tag) -> bool {
@@ -243,7 +256,15 @@ impl<'a> Builder<'a> {
                 }
                 Event::Start(Tag::Heading { level, .. }) => {
                     self.flush(&mut out);
-                    let spans = self.inline_until_end();
+                    let mut spans = self.inline_until_end();
+                    // A logo in the heading (`# <img src=...> Title`) goes left of the title text, not under it.
+                    if !self.pending.is_empty() {
+                        let (key, _alt, link) = self.pending.remove(0);
+                        if let Some(first) = spans.first_mut() {
+                            first.text = first.text.trim_start().to_string();
+                        }
+                        spans.insert(0, Span { icon: Some(key), link, ..Span::default() });
+                    }
                     out.push(MdBlock::Heading(level_num(level), spans));
                     self.flush(&mut out);
                 }
@@ -637,7 +658,19 @@ impl<'a> Builder<'a> {
     /// Local images are decoded now and drawn after the paragraph; anything else shows its alt text.
     fn add_image(&mut self, url: &str, alt: String) {
         let link = self.links.last().cloned();
-        if !self.images.contains_key(url) && self.images.len() < MAX_IMAGES {
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            // Fetched later, in the background (the document must not wait for the network).
+            let known = self.remote.iter().any(|u| u == url);
+            if known || self.remote.len() < crate::limits::count(MAX_WEB_IMAGES) {
+                if !known {
+                    self.remote.push(url.to_string());
+                }
+                self.pending.push((url.to_string(), alt, link));
+                return;
+            }
+        }
+        if !self.images.contains_key(url) && self.images.len() < crate::limits::count(MAX_IMAGES) {
             if let Some(image) = load_local_image(&self.base, url) {
                 self.images.insert(url.to_string(), image);
             }
@@ -781,8 +814,13 @@ fn split_urls(text: &str) -> Vec<(String, Option<String>)> {
 /// A local .svg drawn on a transparent background (README logos and badges).
 fn load_local_svg(path: &Path) -> Option<egui::ColorImage> {
     let data = std::fs::read(path).ok().filter(|d| d.len() < 8 << 20)?;
+    svg_to_image(&data, path.parent().map(Path::to_path_buf))
+}
+
+fn svg_to_image(data: &[u8], resources_dir: Option<PathBuf>) -> Option<egui::ColorImage> {
+    let data = data.to_vec();
     let mut options = resvg::usvg::Options::default();
-    options.resources_dir = path.parent().map(Path::to_path_buf);
+    options.resources_dir = resources_dir;
     if data.windows(5).any(|w| w == b"<text") {
         std::sync::Arc::make_mut(&mut options.fontdb).load_system_fonts();
     }
@@ -794,6 +832,45 @@ fn load_local_svg(path: &Path) -> Option<egui::ColorImage> {
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)?;
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
     Some(egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pixmap.data()))
+}
+
+/// A GitHub "blob" page address shows an HTML page; the same path under /raw/ is the file itself.
+fn web_url(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://github.com/") {
+        if let Some(i) = rest.find("/blob/") {
+            return format!("https://github.com/{}/raw/{}", &rest[..i], &rest[i + 6..]);
+        }
+    }
+    url.to_string()
+}
+
+/// Downloads and decodes one picture (PNG, JPEG, GIF, WebP, BMP, ICO, SVG ...). Runs on a helper thread; `None` on
+/// any failure (no network, not a picture, too big), which leaves the alt text in place.
+fn fetch_web_image(url: &str) -> Option<egui::ColorImage> {
+    let url = web_url(url);
+    let agent = ureq::AgentBuilder::new()
+        .timeout(WEB_TIMEOUT)
+        .user_agent("Glimpse (file previewer)")
+        .redirects(5)
+        .build();
+    let response = agent.get(&url).call().ok()?;
+    let mut data = Vec::new();
+    response.into_reader().take(WEB_IMAGE_MAX_BYTES + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > WEB_IMAGE_MAX_BYTES {
+        return None;
+    }
+    let path_part = url.split(|c| c == '?' || c == '#').next().unwrap_or("").to_ascii_lowercase();
+    let head = String::from_utf8_lossy(&data[..data.len().min(600)]).to_ascii_lowercase();
+    if path_part.ends_with(".svg") || path_part.ends_with(".svgz") || head.contains("<svg") {
+        return svg_to_image(&data, None);
+    }
+    let mut img = image::load_from_memory(&data).ok()?;
+    if img.width() > crate::limits::side(MAX_IMAGE_SIDE) || img.height() > crate::limits::side(MAX_IMAGE_SIDE) {
+        img = crate::limits::fit(img, MAX_IMAGE_SIDE);
+    }
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
 
 fn load_local_image(base: &Path, url: &str) -> Option<egui::ColorImage> {
@@ -812,8 +889,8 @@ fn load_local_image(base: &Path, url: &str) -> Option<egui::ColorImage> {
         return load_local_svg(&path);
     }
     let mut img = image::ImageReader::open(&path).ok()?.with_guessed_format().ok()?.decode().ok()?;
-    if img.width() > MAX_IMAGE_SIDE || img.height() > MAX_IMAGE_SIDE {
-        img = img.resize(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE, image::imageops::FilterType::Triangle);
+    if img.width() > crate::limits::side(MAX_IMAGE_SIDE) || img.height() > crate::limits::side(MAX_IMAGE_SIDE) {
+        img = crate::limits::fit(img, MAX_IMAGE_SIDE);
     }
     let rgba = img.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
@@ -888,6 +965,8 @@ pub struct MarkdownView {
     path: PathBuf,
     blocks: Vec<MdBlock>,
     textures: HashMap<String, egui::TextureHandle>,
+    /// Pictures from the web arrive here, one by one, from a helper thread.
+    web_rx: Option<mpsc::Receiver<(String, egui::ColorImage)>>,
     lines: Vec<String>,
     truncated: bool,
     hl: crate::content::Colors,
@@ -952,10 +1031,28 @@ impl MarkdownView {
                 (key, ctx.load_texture(format!("md-image-{i}"), image, egui::TextureOptions::LINEAR))
             })
             .collect();
+        let web_rx = if doc.remote.is_empty() {
+            None
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let (urls, job_ctx) = (doc.remote.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                for url in urls {
+                    if let Some(image) = fetch_web_image(&url) {
+                        if tx.send((url, image)).is_err() {
+                            return; // the preview was closed
+                        }
+                        job_ctx.request_repaint();
+                    }
+                }
+            });
+            Some(rx)
+        };
         Self {
             path,
             blocks: doc.blocks,
             textures,
+            web_rx,
             lines,
             truncated,
             hl,
@@ -1046,6 +1143,18 @@ impl MarkdownView {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        // Pictures that finished downloading become textures.
+        if let Some(rx) = &self.web_rx {
+            let mut arrived = Vec::new();
+            while let Ok(item) = rx.try_recv() {
+                arrived.push(item);
+            }
+            for (url, image) in arrived {
+                let name = format!("md-web-{}", self.textures.len());
+                let texture = ui.ctx().load_texture(name, image, egui::TextureOptions::LINEAR);
+                self.textures.insert(url, texture);
+            }
+        }
         let ctx = ui.ctx().clone();
         let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         ui.horizontal(|ui| {
@@ -1251,7 +1360,22 @@ fn block_ui(ui: &mut egui::Ui, block: &MdBlock, env: Env) {
             let size = size * env.scale;
             let color = if *level == 6 { MUTED } else { STRONG };
             ui.add_space(if *level <= 2 { 10.0 } else { 6.0 });
-            inline_ui(ui, spans, size, color, env);
+            // A logo at the start of the heading is drawn at the height of the text, with the title to its right.
+            let icon = spans.first().and_then(|s| s.icon.as_deref()).and_then(|key| env.textures.get(key));
+            let rest: &[Span] = if spans.first().map_or(false, |s| s.icon.is_some()) { &spans[1..] } else { &spans[..] };
+            match icon {
+                Some(texture) => {
+                    let tex = texture.size_vec2();
+                    let h = size * 1.15;
+                    let w = if tex.y > 0.0 { h * tex.x / tex.y } else { h };
+                    ui.horizontal(|ui| {
+                        ui.image((texture.id(), vec2(w, h)));
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| inline_ui(ui, rest, size, color, env));
+                    });
+                }
+                None => inline_ui(ui, rest, size, color, env),
+            }
             if underline {
                 ui.add_space(6.0);
                 rule_ui(ui);
@@ -1358,20 +1482,22 @@ fn block_ui(ui: &mut egui::Ui, block: &MdBlock, env: Env) {
                 widths.iter_mut().for_each(|w| *w = (*w * squeeze).max(64.0));
             }
             egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
-                egui::Grid::new("md_table").spacing([0.0, 0.0]).show(ui, |ui| {
-                    if !head.is_empty() {
-                        for c in 0..cols {
-                            cell_ui(ui, head.get(c), true, false, widths[c], align.get(c).copied().unwrap_or(0), env);
-                        }
-                        ui.end_row();
-                    }
-                    for (r, row) in rows.iter().enumerate() {
-                        for c in 0..cols {
-                            cell_ui(ui, row.get(c), false, r % 2 == 0, widths[c], align.get(c).copied().unwrap_or(0), env);
-                        }
-                        ui.end_row();
-                    }
-                });
+                // Rows are laid out by hand: every cell of a row is measured first, then all the cell boxes are
+                // drawn with the height of the tallest one. (egui::Grid sized each box to its own text, so cells
+                // with wrapped text had borders of different heights and overlapped the next row.)
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                let aligns: Vec<u8> = (0..cols).map(|c| align.get(c).copied().unwrap_or(0)).collect();
+                let mut row_id = 0usize;
+                if !head.is_empty() {
+                    let cells: Vec<Option<&Vec<Span>>> = (0..cols).map(|c| head.get(c)).collect();
+                    table_row(ui, &cells, &widths, &aligns, true, false, row_id, env);
+                    row_id += 1;
+                }
+                for (r, row) in rows.iter().enumerate() {
+                    let cells: Vec<Option<&Vec<Span>>> = (0..cols).map(|c| row.get(c)).collect();
+                    table_row(ui, &cells, &widths, &aligns, false, r % 2 == 0, row_id, env);
+                    row_id += 1;
+                }
             });
         }
         MdBlock::Details { summary, open, blocks } => {
@@ -1453,35 +1579,63 @@ fn marker_ui(ui: &mut egui::Ui, number: Option<u64>, task: Option<bool>, env: En
     );
 }
 
-fn cell_ui(ui: &mut egui::Ui, spans: Option<&Vec<Span>>, header: bool, shade: bool, col_w: f32, align: u8, env: Env) {
+/// One table row: measures each cell's text, then draws the boxes (fill + border) at the height of the tallest cell.
+#[allow(clippy::too_many_arguments)]
+fn table_row(
+    ui: &mut egui::Ui,
+    cells: &[Option<&Vec<Span>>],
+    widths: &[f32],
+    align: &[u8],
+    header: bool,
+    shade: bool,
+    row_id: usize,
+    env: Env,
+) {
+    let origin = ui.cursor().min;
+    let size = BASE * env.scale;
+    let mut row_h = size * 1.45 + 4.0 + 12.0;
+    let mut boxes = Vec::with_capacity(cells.len());
+    let mut x = origin.x;
+    for (c, cell) in cells.iter().enumerate() {
+        let w = widths[c];
+        let inner_w = (w - 24.0).max(40.0);
+        // The box is painted after the text is measured; its slot is reserved now so it ends up behind the text.
+        let slot = ui.painter().add(egui::Shape::Noop);
+        let inner = Rect::from_min_size(egui::pos2(x + 12.0, origin.y + 6.0), vec2(inner_w, 20_000.0));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Min))
+                .id_salt(("md_cell", row_id, c)),
+        );
+        child.set_width(inner_w);
+        child.spacing_mut().item_spacing.y = 0.0;
+        if let Some(spans) = cell {
+            // Centre / right alignment: push single-line text over by the free space.
+            let indent = match align.get(c).copied().unwrap_or(0) {
+                0 => 0.0,
+                a => {
+                    let text = spans_text(spans);
+                    let width = child.fonts(|f| f.layout_no_wrap(text, FontId::proportional(size), Color32::WHITE).size().x);
+                    let free = (child.available_width() - width - 2.0).max(0.0);
+                    if a == 1 { free / 2.0 } else { free }
+                }
+            };
+            inline_ui_indented(&mut child, spans, size, if header { STRONG } else { env.text }, env, indent);
+        }
+        row_h = row_h.max(child.min_rect().height() + 12.0);
+        boxes.push((slot, x, w));
+        x += w;
+    }
     let fill = if shade { CODE_BG } else { Color32::TRANSPARENT };
-    egui::Frame::none()
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .inner_margin(Margin::symmetric(12.0, 6.0))
-        .show(ui, |ui| {
-            ui.set_width((col_w - 25.0).max(40.0));
-            ui.set_min_height(BASE * env.scale * 1.45 + 4.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            match spans {
-                Some(spans) => {
-                    let size = BASE * env.scale;
-                    // Centre / right alignment: push single-line text over by the free space.
-                    let indent = if align == 0 {
-                        0.0
-                    } else {
-                        let text = spans_text(spans);
-                        let width = ui.fonts(|f| f.layout_no_wrap(text, FontId::proportional(size), Color32::WHITE).size().x);
-                        let free = (ui.available_width() - width - 2.0).max(0.0);
-                        if align == 1 { free / 2.0 } else { free }
-                    };
-                    inline_ui_indented(ui, spans, size, if header { STRONG } else { env.text }, env, indent)
-                }
-                None => {
-                    ui.label("");
-                }
-            }
-        });
+    for (slot, bx, w) in boxes {
+        let rect = Rect::from_min_size(egui::pos2(bx, origin.y), vec2(w, row_h));
+        ui.painter().set(
+            slot,
+            egui::Shape::Rect(egui::epaint::RectShape::new(rect, 0.0, fill, Stroke::new(1.0_f32, BORDER))),
+        );
+    }
+    ui.allocate_space(vec2(widths.iter().sum::<f32>(), row_h));
 }
 
 /// One paragraph of mixed text: wraps across runs; links are clickable.
@@ -1490,6 +1644,32 @@ fn inline_ui(ui: &mut egui::Ui, spans: &[Span], size: f32, color: Color32, env: 
 }
 
 fn inline_ui_indented(ui: &mut egui::Ui, spans: &[Span], size: f32, color: Color32, env: Env, indent: f32) {
+    // Sinhala, Hindi, Tamil, Arabic ...: egui can't shape them, so the paragraph is drawn by the shaping engine.
+    // (Paragraphs with links keep the ordinary path, which makes the links clickable.)
+    if spans.iter().any(|s| crate::theme::shaped::needs_shaping(&s.text)) && spans.iter().all(|s| s.link.is_none()) {
+        let runs: Vec<crate::theme::shaped::Run> = spans
+            .iter()
+            .map(|span| crate::theme::shaped::Run {
+                text: if span.br { "\n".to_string() } else { span.text.clone() },
+                size: if span.code { size * 0.9 } else if span.sup { size * 0.7 } else { size },
+                color: if span.code {
+                    TEXT
+                } else if span.dim {
+                    MUTED
+                } else if span.bold {
+                    STRONG
+                } else {
+                    color
+                },
+                bold: span.bold,
+                italic: span.italic,
+                mono: span.code,
+                strike: span.strike,
+            })
+            .collect();
+        crate::theme::shaped::paragraph(ui, &runs, indent, None);
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
         ui.set_row_height(size * 1.45);

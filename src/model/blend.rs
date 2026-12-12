@@ -214,7 +214,7 @@ fn decode_zstd_frame(frame: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
             Ok(0) => break,
             Ok(n) => {
                 out.extend_from_slice(&chunk[..n]);
-                if out.len() as u64 > MAX_BLEND {
+                if out.len() as u64 > crate::limits::bytes(MAX_BLEND) {
                     return Err("This .blend is too large to unpack for a preview".into());
                 }
             }
@@ -291,7 +291,7 @@ fn unzstd(d: &[u8]) -> Result<Vec<u8>, String> {
             Ok(0) => break,
             Ok(n) => {
                 out.extend_from_slice(&chunk[..n]);
-                if out.len() as u64 > MAX_BLEND {
+                if out.len() as u64 > crate::limits::bytes(MAX_BLEND) {
                     return Err("This .blend is too large to unpack for a preview".into());
                 }
             }
@@ -310,8 +310,9 @@ fn open(path: &Path) -> Result<BlendFile, String> {
     let mut d = std::fs::read(fs_path(path)).map_err(|e| e.to_string())?;
     if d.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
+        let limit = crate::limits::bytes(MAX_BLEND);
         flate2::read::GzDecoder::new(&d[..])
-            .take(MAX_BLEND)
+            .take(limit)
             .read_to_end(&mut out)
             .map_err(|e| format!("Can't unpack this compressed .blend: {e}"))?;
         d = out;

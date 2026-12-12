@@ -25,7 +25,7 @@ pub fn list(dir: &Path) -> Result<FolderListing, String> {
     let mut entries = Vec::new();
     let mut truncated = false;
     for item in read_dir.flatten() {
-        if entries.len() >= MAX_ENTRIES {
+        if entries.len() >= crate::limits::count(MAX_ENTRIES) {
             truncated = true;
             break;
         }
@@ -44,4 +44,29 @@ pub fn list(dir: &Path) -> Result<FolderListing, String> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Ok(FolderListing { dir: dir.to_path_buf(), entries, truncated })
+}
+
+/// Total size of everything inside `dir` (sub-folders included), for the folder card. Stops after `limit` or when
+/// the time is up; the flag says whether the number is complete.
+pub fn tree_size(dir: &Path, limit: std::time::Duration) -> (u64, bool) {
+    let start = std::time::Instant::now();
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(d) = stack.pop() {
+        let Ok(read_dir) = fs::read_dir(&d) else { continue };
+        for item in read_dir.flatten() {
+            seen += 1;
+            if seen % 256 == 0 && start.elapsed() > limit {
+                return (total, false);
+            }
+            let Ok(kind) = item.file_type() else { continue };
+            if kind.is_dir() {
+                stack.push(item.path());
+            } else if kind.is_file() {
+                total += item.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    (total, true)
 }

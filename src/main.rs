@@ -6,29 +6,38 @@
 //                                      --via-shortcut, --no-status-bar)
 #![windows_subsystem = "windows"]
 
+mod adobe;
 mod aep;
+mod anim;
 mod appinfo;
 mod archive;
 mod cards;
 mod content;
+mod db;
 mod find;
 mod folder;
 mod highlight;
 mod htmlview;
 mod icons;
+mod imgfmt;
 mod ipc;
 mod launcher;
+mod limits;
 mod markdown;
 mod media;
 mod model;
 mod office;
+mod openwith;
 mod passwords;
 mod pathsetup;
 mod pdf;
 mod preview;
+mod rawimg;
 mod settings;
 mod shortcut;
 mod theme;
+mod fontview;
+mod torrent;
 mod tray;
 mod window;
 

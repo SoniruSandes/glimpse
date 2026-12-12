@@ -1,9 +1,13 @@
-//! Simplified Office previews: docx (text, headings, tables), pptx (slide text),
-//! xlsx/xls/ods (calamine) and csv/tsv. Images and layout are not rendered.
+//! Simplified Office previews: docx (text, headings, tables), pptx (slide text here; the look of the slides is drawn by
+//! pptx_svg.rs), xlsx/xls/ods (calamine) and csv/tsv.
 
 use std::{fs::File, io::Read, path::Path};
 
 use calamine::{open_workbook_auto, Data, Reader};
+
+// Slides drawn as they look (colours, shapes, pictures): see pptx_svg.rs. Declared here because it uses this file's XML helpers.
+#[path = "pptx_svg.rs"]
+pub mod pptx_svg;
 
 const MAX_ROWS: usize = 5_000;
 const MAX_COLS: usize = 60;
@@ -18,6 +22,8 @@ pub struct Sheet {
     pub row0: u32,
     pub col0: u32,
     pub truncated: bool,
+    /// Merged cells (first row, first column, last row, last column; counted from the first shown row / column).
+    pub merges: Vec<(usize, usize, usize, usize)>,
 }
 
 pub enum Block {
@@ -37,25 +43,100 @@ pub struct Slide {
 
 pub fn load_workbook(path: &Path) -> Result<Vec<Sheet>, String> {
     let mut workbook = open_workbook_auto(path).map_err(|e| e.to_string())?;
+    let mut merged = xlsx_merges(path);
     let mut sheets = Vec::new();
     for name in workbook.sheet_names() {
         let Ok(range) = workbook.worksheet_range(&name) else { continue };
         let (row0, col0) = range.start().unwrap_or((0, 0));
         let mut rows = Vec::new();
         let mut ncols = 0;
-        for row in range.rows().take(MAX_ROWS) {
-            let cells: Vec<String> = row.iter().take(MAX_COLS).map(cell_text).collect();
+        for row in range.rows().take(crate::limits::count(MAX_ROWS)) {
+            let cells: Vec<String> = row.iter().take(crate::limits::count(MAX_COLS)).map(cell_text).collect();
             ncols = ncols.max(cells.len());
             rows.push(cells);
         }
-        let truncated = range.height() > MAX_ROWS || range.width() > MAX_COLS;
-        sheets.push(Sheet { name, rows, ncols, row0, col0, truncated });
+        let truncated = range.height() > crate::limits::count(MAX_ROWS) || range.width() > crate::limits::count(MAX_COLS);
+        // Merged cells, moved to this sheet's own row / column numbers and cut to what is shown.
+        let merges = merged
+            .remove(&name)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(r0, c0, r1, c1)| {
+                if r1 < row0 || c1 < col0 {
+                    return None;
+                }
+                let (r0, c0) = ((r0.max(row0) - row0) as usize, (c0.max(col0) - col0) as usize);
+                let (r1, c1) = (((r1 - row0) as usize).min(rows.len().saturating_sub(1)), ((c1 - col0) as usize).min(ncols.saturating_sub(1)));
+                (r0 <= r1 && c0 <= c1 && (r1 > r0 || c1 > c0)).then_some((r0, c0, r1, c1))
+            })
+            .collect();
+        sheets.push(Sheet { name, rows, ncols, row0, col0, truncated, merges });
     }
     if sheets.is_empty() {
         Err("No readable sheets".into())
     } else {
         Ok(sheets)
     }
+}
+
+/// Merged cell ranges of an .xlsx, by sheet name: (first row, first column, last row, last column), counted from 0.
+/// Other formats (or any trouble reading the file's XML) simply give no merges.
+fn xlsx_merges(path: &Path) -> std::collections::HashMap<String, Vec<(u32, u32, u32, u32)>> {
+    let mut out = std::collections::HashMap::new();
+    let (Ok(book), Ok(rels)) = (read_zip_text(path, "xl/workbook.xml"), read_zip_text(path, "xl/_rels/workbook.xml.rels")) else {
+        return out;
+    };
+    // relationship id -> file
+    let mut targets = std::collections::HashMap::new();
+    for t in tokenize(&rels) {
+        if let Tok::Open { name, attrs, .. } = t {
+            if name == "Relationship" {
+                if let (Some(id), Some(target)) = (attr(attrs, "Id"), attr(attrs, "Target")) {
+                    let target = target.trim_start_matches('/');
+                    let full = if target.starts_with("xl/") { target.to_string() } else { format!("xl/{target}") };
+                    targets.insert(id.to_string(), full);
+                }
+            }
+        }
+    }
+    for t in tokenize(&book) {
+        let Tok::Open { name, attrs, .. } = t else { continue };
+        if name != "sheet" {
+            continue;
+        }
+        let (Some(sheet_name), Some(rid)) = (attr(attrs, "name"), attr(attrs, "r:id")) else { continue };
+        let Some(file) = targets.get(rid) else { continue };
+        let Ok(xml) = read_zip_text(path, file) else { continue };
+        let mut list = Vec::new();
+        for t in tokenize(&xml) {
+            if let Tok::Open { name: "mergeCell", attrs, .. } = t {
+                if let Some((a, b)) = attr(attrs, "ref").and_then(|r| r.split_once(':')) {
+                    if let (Some((r0, c0)), Some((r1, c1))) = (cell_ref(a), cell_ref(b)) {
+                        list.push((r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1)));
+                    }
+                }
+            }
+        }
+        if !list.is_empty() {
+            out.insert(unescape(sheet_name), list);
+        }
+    }
+    out
+}
+
+/// "C12" -> (row 11, column 2), counted from 0.
+fn cell_ref(s: &str) -> Option<(u32, u32)> {
+    let letters: String = s.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let digits = &s[letters.len()..];
+    if letters.is_empty() || digits.is_empty() {
+        return None;
+    }
+    let mut col = 0u32;
+    for c in letters.chars() {
+        col = col.checked_mul(26)?.checked_add(c.to_ascii_uppercase() as u32 - 'A' as u32 + 1)?;
+    }
+    let row: u32 = digits.parse().ok()?;
+    Some((row.checked_sub(1)?, col - 1))
 }
 
 pub fn load_csv(path: &Path, tab_separated: bool) -> Result<Vec<Sheet>, String> {
@@ -70,20 +151,20 @@ pub fn load_csv(path: &Path, tab_separated: bool) -> Result<Vec<Sheet>, String> 
     let mut truncated = false;
     for record in reader.byte_records() {
         let Ok(record) = record else { continue };
-        if rows.len() >= MAX_ROWS {
+        if rows.len() >= crate::limits::count(MAX_ROWS) {
             truncated = true;
             break;
         }
         let cells: Vec<String> = record
             .iter()
-            .take(MAX_COLS)
+            .take(crate::limits::count(MAX_COLS))
             .map(|f| String::from_utf8_lossy(f).into_owned())
             .collect();
         ncols = ncols.max(cells.len());
         rows.push(cells);
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(vec![Sheet { name, rows, ncols, row0: 0, col0: 0, truncated }])
+    Ok(vec![Sheet { name, rows, ncols, row0: 0, col0: 0, truncated, merges: Vec::new() }])
 }
 
 fn cell_text(cell: &Data) -> String {
@@ -196,7 +277,7 @@ pub fn load_docx(path: &Path) -> Result<Vec<Block>, String> {
                 _ => {}
             },
         }
-        if blocks.len() >= MAX_BLOCKS {
+        if blocks.len() >= crate::limits::count(MAX_BLOCKS) {
             break;
         }
     }
@@ -239,14 +320,14 @@ pub fn load_pptx(path: &Path) -> Result<Vec<Slide>, String> {
         })
         .collect();
     names.sort();
-    names.truncate(MAX_SLIDES);
+    names.truncate(crate::limits::count(MAX_SLIDES));
 
     let mut slides = Vec::new();
     for (_, name) in names {
         let mut xml = String::new();
         let mut entry = zip.by_name(&name).map_err(|e| e.to_string())?;
         (&mut entry)
-            .take(MAX_XML_BYTES)
+            .take(crate::limits::bytes(MAX_XML_BYTES))
             .read_to_string(&mut xml)
             .map_err(|e| e.to_string())?;
         drop(entry);
@@ -298,7 +379,7 @@ fn read_zip_text(path: &Path, name: &str) -> Result<String, String> {
     let mut entry = zip.by_name(name).map_err(|e| format!("{name}: {e}"))?;
     let mut text = String::new();
     (&mut entry)
-        .take(MAX_XML_BYTES)
+        .take(crate::limits::bytes(MAX_XML_BYTES))
         .read_to_string(&mut text)
         .map_err(|e| e.to_string())?;
     Ok(text)

@@ -1,10 +1,16 @@
 //! Shared look: theme, icon font, icon buttons, list rows, the floating page switcher.
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, FontFamily, FontId, Margin, Rect, Response, RichText, Rounding, Sense, Stroke,
+    self, pos2, vec2, Align2, Color32, FontFamily, FontId, Margin, Rect, Response, RichText, Rounding, Sense,
 };
 
 use crate::icons;
+
+// Font fallbacks and shaped text live in their own files; they are declared here (not in main.rs) on purpose.
+#[path = "fallback_fonts.rs"]
+pub mod fallback_fonts;
+#[path = "shaped.rs"]
+pub mod shaped;
 
 pub const ACCENT: Color32 = Color32::from_rgb(86, 140, 255);
 pub const PANEL_FILL: Color32 = Color32::from_rgb(24, 24, 28);
@@ -19,14 +25,106 @@ pub fn icon_text(glyph: &str, size: f32) -> RichText {
     RichText::new(glyph).family(icon_family()).size(size)
 }
 
-pub fn install(ctx: &egui::Context) {
+/// egui's fonts + the icon font + the given system fallback fonts (other scripts).
+fn definitions(fallbacks: &[(String, egui::FontData)]) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "phosphor".to_owned(),
         egui::FontData::from_static(include_bytes!("../assets/Phosphor.ttf")),
     );
     fonts.families.insert(icon_family(), vec!["phosphor".to_owned()]);
-    ctx.set_fonts(fonts);
+    fallback_fonts::add(&mut fonts, fallbacks);
+    // The font being previewed (font preview only): a family of its own, so it never changes the app's own text.
+    if let Some(data) = PREVIEW_FONT.lock().ok().and_then(|g| g.clone()) {
+        fonts.font_data.insert("preview-font".to_owned(), data);
+        fonts.families.insert(preview_family(), vec!["preview-font".to_owned()]);
+    }
+    fonts
+}
+
+static PREVIEW_FONT: std::sync::Mutex<Option<egui::FontData>> = std::sync::Mutex::new(None);
+static HEAVY_FONTS: std::sync::OnceLock<Vec<(String, egui::FontData)>> = std::sync::OnceLock::new();
+
+/// The family that draws the font that is being previewed.
+pub fn preview_family() -> egui::FontFamily {
+    egui::FontFamily::Name("preview-font".into())
+}
+
+/// Make `bytes` (a .ttf / .otf that was already checked) available as `preview_family()` from the next frame on.
+pub fn set_preview_font(ctx: &egui::Context, bytes: &'static [u8]) {
+    if let Ok(mut g) = PREVIEW_FONT.lock() {
+        *g = Some(egui::FontData::from_static(bytes));
+    }
+    let mut all = LIGHT_FONTS.get().cloned().unwrap_or_default();
+    if let Some(heavy) = HEAVY_FONTS.get() {
+        all.extend(heavy.iter().cloned());
+    }
+    ctx.set_fonts(definitions(&all));
+    ctx.request_repaint();
+}
+
+static FONT_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+static LIGHT_FONTS: std::sync::OnceLock<Vec<(String, egui::FontData)>> = std::sync::OnceLock::new();
+static HEAVY_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Plain-text kinds whose content we scan ourselves: the big CJK fonts (tens of MB of RAM) are only loaded for
+/// them when the text really contains Chinese / Japanese / Korean characters.
+pub fn is_plain_text_path(path: &std::path::Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "txt" | "log" | "ini" | "cfg" | "conf" | "json" | "xml" | "yaml" | "yml" | "toml" | "md" | "markdown"
+            | "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "hpp" | "java" | "css" | "sh" | "bat" | "ps1"
+            | "ttf" | "otf" | "ttc" | "html" | "htm" | "sql" | "go" | "cs" | "php" | "rb" | "lua" | "kt" | "swift"
+    )
+}
+
+/// True when `text` has characters that only the CJK fallback fonts can draw.
+pub fn needs_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        let u = c as u32;
+        (0x2E80..=0x9FFF).contains(&u)      // CJK radicals, kana, punctuation, ideographs
+            || (0xA960..=0xA97F).contains(&u)
+            || (0xAC00..=0xD7FF).contains(&u) // Hangul
+            || (0xF900..=0xFAFF).contains(&u)
+            || (0xFE30..=0xFE4F).contains(&u)
+            || (0xFF00..=0xFFEF).contains(&u)
+            || (0x20000..=0x2FFFF).contains(&u)
+    })
+}
+
+/// Load the big CJK fonts now (once). Safe to call from any thread, any number of times.
+pub fn ensure_heavy_fonts() {
+    use std::sync::atomic::Ordering;
+    let (Some(ctx), Some(light)) = (FONT_CTX.get(), LIGHT_FONTS.get()) else { return };
+    if HEAVY_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (font_ctx, light) = (ctx.clone(), light.clone());
+    std::thread::spawn(move || {
+        let heavy = fallback_fonts::heavy();
+        if heavy.is_empty() {
+            return;
+        }
+        let _ = HEAVY_FONTS.set(heavy.clone());
+        let mut all = light;
+        all.extend(heavy);
+        font_ctx.set_fonts(definitions(&all));
+        font_ctx.request_repaint();
+    });
+}
+
+/// `eager_heavy_fonts`: load the CJK fonts right away (in the background) instead of waiting until the text needs them.
+pub fn install(ctx: &egui::Context, eager_heavy_fonts: bool) {
+    // Small system fonts (Sinhala, Tamil, Arabic, Thai...) right away; the big CJK fonts follow from a background
+    // thread (or only when the content needs them), so opening a preview never waits for tens of megabytes.
+    let light = fallback_fonts::light();
+    ctx.set_fonts(definitions(&light));
+    let _ = FONT_CTX.set(ctx.clone());
+    let _ = LIGHT_FONTS.set(light);
+    if eager_heavy_fonts {
+        ensure_heavy_fonts();
+    }
 
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = PANEL_FILL;
@@ -138,7 +236,8 @@ pub fn list_row(ui: &mut egui::Ui, selected: bool, glyph: &str, name: &str, trai
     response
 }
 
-/// A pill centred at the bottom of `area`: previous, "3 / 12", next. Returns (previous clicked, next clicked).
+/// A quiet pill centred at the bottom of `area`: previous, "3 / 12", next. It fades out when the mouse has been still
+/// for a moment and returns on movement or when the page changes. Returns (previous clicked, next clicked).
 pub fn floating_pager(
     ctx: &egui::Context,
     id: egui::Id,
@@ -147,42 +246,79 @@ pub fn floating_pager(
     can_prev: bool,
     can_next: bool,
 ) -> (bool, bool) {
+    const IDLE_SECONDS: f64 = 2.2;
+    let now = ctx.input(|i| i.time);
+    let active = ctx.input(|i| {
+        i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed() || i.smooth_scroll_delta != egui::Vec2::ZERO
+    });
+    let state_id = id.with("pager_state");
+    let (mut last_active, last_label) = ctx
+        .data_mut(|d| d.get_temp::<(f64, String)>(state_id))
+        .unwrap_or((now, label.to_string()));
+    if active || last_label != label {
+        last_active = now;
+    }
+    ctx.data_mut(|d| d.insert_temp(state_id, (last_active, label.to_string())));
+    let idle = now - last_active;
+    let alpha = ctx.animate_value_with_time(id.with("pager_alpha"), if idle < IDLE_SECONDS { 1.0 } else { 0.0 }, 0.3);
+    if idle < IDLE_SECONDS {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((IDLE_SECONDS - idle).max(0.05)));
+    }
+    if alpha < 0.02 {
+        return (false, false);
+    }
+
     let mut prev = false;
     let mut next = false;
     egui::Area::new(id)
         .order(egui::Order::Foreground)
         .pivot(Align2::CENTER_BOTTOM)
-        .fixed_pos(pos2(area.center().x, area.bottom() - 16.0))
+        .fixed_pos(pos2(area.center().x, area.bottom() - 18.0))
         .show(ctx, |ui| {
             egui::Frame::none()
-                .fill(Color32::from_rgba_unmultiplied(36, 36, 43, 238))
-                .rounding(Rounding::same(22.0))
-                .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(30)))
-                .inner_margin(Margin::symmetric(6.0, 4.0))
+                .fill(Color32::from_rgba_unmultiplied(22, 22, 27, 205).gamma_multiply(alpha))
+                .rounding(Rounding::same(18.0))
+                .inner_margin(Margin::symmetric(4.0, 2.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        prev = icon_button(ui, icons::CARET_LEFT, "Previous", false, can_prev).clicked();
-                        ui.add_sized([86.0, 30.0], egui::Label::new(RichText::new(label).size(14.5).strong()));
-                        next = icon_button(ui, icons::CARET_RIGHT, "Next", false, can_next).clicked();
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        prev = pager_button(ui, icons::CARET_LEFT, can_prev, alpha);
+                        ui.add_sized(
+                            [58.0, 28.0],
+                            egui::Label::new(RichText::new(label).size(13.0).color(Color32::from_gray(185).gamma_multiply(alpha))),
+                        );
+                        next = pager_button(ui, icons::CARET_RIGHT, can_next, alpha);
                     });
                 });
         });
     (prev, next)
 }
 
+/// A round, borderless chevron button for the pager.
+fn pager_button(ui: &mut egui::Ui, glyph: &str, enabled: bool, alpha: f32) -> bool {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), sense);
+    if enabled && response.hovered() {
+        ui.painter().circle_filled(rect.center(), 14.0, Color32::from_white_alpha(26).gamma_multiply(alpha));
+    }
+    let tint = if enabled { Color32::from_gray(220) } else { Color32::from_gray(85) };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::new(14.0, icon_family()), tint.gamma_multiply(alpha));
+    enabled && response.clicked()
+}
+
 /// Icon for a file, by extension.
 pub fn file_icon(name: &str) -> &'static str {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "psd" | "ai" | "svg" => icons::FILE_IMAGE,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "psd" | "psb" | "psdt" | "ai" | "ait" | "eps" | "indd" | "indt" | "svg" | "fig" | "apng"
+        | "heic" | "heif" | "hif" | "avif" | "avifs" | "jxl" | "dng" | "cr2" | "cr3" | "nef" | "nrw" | "arw" | "sr2" | "srf" | "orf" | "rw2" | "pef" | "raf" => icons::FILE_IMAGE,
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "m4v" | "mpg" | "mpeg" | "ts" | "m2ts" | "3gp" | "ogv" => {
             icons::FILE_VIDEO
         }
         "mp3" | "wav" | "flac" | "ogg" | "oga" | "opus" | "m4a" | "aac" | "wma" | "aiff" | "ape" | "mka" => icons::FILE_AUDIO,
         "exe" | "msi" | "dll" => icons::FILE_CODE,
         "lnk" => icons::LINK_SIMPLE,
-        "aep" | "aepx" => icons::FILM_STRIP,
+        "aep" | "aepx" | "prproj" | "mogrt" | "aegraphic" => icons::FILM_STRIP,
         "obj" | "stl" | "ply" | "gltf" | "glb" | "fbx" | "blend" => icons::CUBE,
         "pdf" => icons::FILE_PDF,
         "zip" | "7z" | "rar" | "jar" | "apk" | "cbz" | "cbr" | "war" => icons::FILE_ZIP,
@@ -200,6 +336,8 @@ pub fn file_icon(name: &str) -> &'static str {
         "c" | "h" => icons::FILE_C,
         "cpp" | "hpp" | "cc" => icons::FILE_CPP,
         "sql" => icons::FILE_SQL,
+        "ttf" | "otf" | "ttc" => icons::FILE_TXT,
+        "db" | "sqlite" | "sqlite3" | "db3" | "s3db" | "sl3" | "sqlitedb" | "gpkg" | "mbtiles" | "vscdb" | "torrent" => icons::DATABASE,
         "md" => icons::FILE_MD,
         "txt" | "log" => icons::FILE_TXT,
         "vue" => icons::FILE_VUE,
@@ -209,5 +347,60 @@ pub fn file_icon(name: &str) -> &'static str {
         | "el" | "scm" | "rkt" | "zig" | "sol" | "f90" | "f95" | "pas" | "asm" | "s" | "graphql" | "gql" | "proto" | "tf"
         | "tfvars" | "hcl" | "cmake" | "glsl" | "hlsl" | "wgsl" => icons::FILE_CODE,
         _ => icons::FILE,
+    }
+}
+
+/// Shorten `text` to fit `max_width` without cutting a word in half: it ends after a whole word (a space, `_`,
+/// `-`, `.`, `|`, `,` ends a word) followed by "…". `max_rows` > 1 allows that many wrapped lines. Only when not
+/// even the first word fits is a word cut (nothing else is possible then).
+pub fn word_fit(ui: &egui::Ui, text: &str, font: egui::FontId, max_width: f32, max_rows: usize) -> String {
+    let rows = |s: &str| -> usize {
+        let mut job = egui::text::LayoutJob::single_section(s.to_owned(), egui::TextFormat::simple(font.clone(), egui::Color32::WHITE));
+        job.wrap.max_width = max_width.max(10.0);
+        ui.fonts(|f| f.layout_job(job)).rows.len().max(1)
+    };
+    if rows(text) <= max_rows {
+        return text.to_owned();
+    }
+    // Candidate ends: right after each separator.
+    let ends: Vec<usize> = text
+        .char_indices()
+        .filter(|(_, c)| c.is_whitespace() || matches!(c, '_' | '-' | '.' | '|' | ','))
+        .map(|(i, c)| i + c.len_utf8())
+        .collect();
+    for &end in ends.iter().rev() {
+        let head = text[..end].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '|' | ',' | '-' | '_' | '.'));
+        if head.is_empty() {
+            continue;
+        }
+        let candidate = format!("{head}…");
+        if rows(&candidate) <= max_rows {
+            return candidate;
+        }
+    }
+    text.to_owned() // the first word alone is too long: the label's own truncation takes over
+}
+
+#[cfg(test)]
+mod word_fit_tests {
+    use super::*;
+    #[test]
+    fn never_cuts_inside_a_word() {
+        let ctx = egui::Context::default();
+        install(&ctx, false);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let t = "Uvindu Ayshcharya Ft. @DILUBeats - Noyanu Hitha Ma (mama asama numba gawama) | Official Music Video [H2w_5SI9Awg] [142.752kbps].webm";
+                let one = word_fit(ui, t, egui::FontId::proportional(15.0), 300.0, 1);
+                let two = word_fit(ui, t, egui::FontId::proportional(21.0), 400.0, 2);
+                println!("{one}\n{two}");
+                for s in [&one, &two] {
+                    let head = s.trim_end_matches('…');
+                    assert!(t.starts_with(head));
+                    let rest = &t[head.len()..];
+                    assert!(head.is_empty() || head.ends_with(|c: char| !c.is_alphanumeric()) || rest.starts_with(|c: char| !c.is_alphanumeric()), "{s}");
+                }
+            });
+        });
     }
 }

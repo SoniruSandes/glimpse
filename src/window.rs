@@ -44,6 +44,7 @@ pub fn set_pinned(on: bool, leave_alone: bool) {
 /// the GPU context, libmpv) is what could leave a window "Not responding", so we skip it.
 pub fn fast_exit() -> ! {
     archive::cleanup_current();
+    keep_awake(false);
     let _ = std::fs::remove_file(pin_marker(std::process::id()));
     #[cfg(windows)]
     unsafe {
@@ -177,3 +178,36 @@ pub fn work_area() -> Option<(i32, i32, i32, i32)> {
 /// Linux: the window manager decides; nothing to do.
 #[cfg(not(windows))]
 pub fn set_taskbar(_visible: bool) {}
+
+
+/// Ask the system not to turn the screen off or go to sleep (a video is playing in a pinned window).
+/// Windows: SetThreadExecutionState (must be called from the same thread each time: the UI thread).
+/// Linux: a `systemd-inhibit` helper that ends by itself when this process ends.
+pub fn keep_awake(on: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
+        let _ = SetThreadExecutionState(if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS });
+    }
+    #[cfg(not(windows))]
+    {
+        use std::sync::Mutex;
+        static HELPER: Mutex<Option<std::process::Child>> = Mutex::new(None);
+        let Ok(mut helper) = HELPER.lock() else { return };
+        if on {
+            if helper.is_none() {
+                let pid = std::process::id().to_string();
+                *helper = std::process::Command::new("systemd-inhibit")
+                    .args(["--what=idle:sleep", "--who=Glimpse", "--why=Playing a video", "--mode=block", "tail", "--pid", &pid, "-f", "/dev/null"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok();
+            }
+        } else if let Some(mut child) = helper.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}

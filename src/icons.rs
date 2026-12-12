@@ -51,6 +51,8 @@ pub const LOCK: &str = "\u{e2fa}";
 pub const ARROWS_OUT: &str = "\u{e0a2}";
 pub const FLOPPY_DISK: &str = "\u{e248}";
 pub const CLOCK: &str = "\u{e19a}";
+pub const DATABASE: &str = "\u{e1de}";
+pub const KEY: &str = "\u{e2d6}";
 pub const TABLE: &str = "\u{e476}";
 pub const STACK: &str = "\u{e466}";
 pub const FILES: &str = "\u{e710}";
@@ -72,3 +74,6 @@ pub const CARET_DOWN: &str = "\u{e136}";
 /// A square with an arrow pointing in: the mini player button.
 pub const ARROW_SQUARE_IN: &str = "\u{e5dc}";
 pub const CUBE: &str = "\u{e1da}";
+
+/// The hamburger: three horizontal lines (page thumbnails button).
+pub const LIST: &str = "\u{e2f0}";

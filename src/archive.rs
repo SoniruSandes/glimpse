@@ -33,9 +33,22 @@ pub struct Listing {
 
 pub fn kind_for_ext(ext: &str) -> Option<Kind> {
     match ext {
-        "zip" | "jar" | "war" | "apk" | "cbz" => Some(Kind::Zip),
+        "zip" | "jar" | "war" | "apk" | "cbz" | "mogrt" | "aegraphic" | "xd" | "idml" => Some(Kind::Zip),
         "7z" => Some(Kind::SevenZ),
         "rar" | "cbr" => Some(Kind::Rar),
+        _ => None,
+    }
+}
+
+/// Archives that open as a card first (like a folder), unless the tray sends them straight to the browsing view.
+/// The Adobe zip-based formats (.xd, .idml, .mogrt ...) have their own previews and are not in this list.
+pub fn card_kind(path: &Path) -> Option<Kind> {
+    if path.is_dir() {
+        return None;
+    }
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    match ext.as_str() {
+        "zip" | "7z" | "rar" | "cbz" | "cbr" | "jar" | "war" | "apk" => kind_for_ext(&ext),
         _ => None,
     }
 }
@@ -52,7 +65,7 @@ pub fn list(path: &Path, kind: Kind) -> Result<Listing, String> {
 
 /// Extract one entry into this preview's temp folder and return its path.
 pub fn extract(path: &Path, kind: Kind, entry: &Entry) -> Result<PathBuf, String> {
-    if entry.size > MAX_EXTRACT {
+    if entry.size > crate::limits::bytes(MAX_EXTRACT) {
         return Err(format!("{} is too large to preview", crate::content::human_size(entry.size)));
     }
     let out = out_path(entry)?;
@@ -114,13 +127,13 @@ fn list_zip(path: &Path) -> Result<(Vec<Entry>, bool), String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let total = zip.len();
-    let mut entries = Vec::with_capacity(total.min(MAX_ENTRIES));
-    for i in 0..total.min(MAX_ENTRIES) {
+    let mut entries = Vec::with_capacity(total.min(crate::limits::count(MAX_ENTRIES)));
+    for i in 0..total.min(crate::limits::count(MAX_ENTRIES)) {
         // "raw" so that encrypted entries still list.
         let f = zip.by_index_raw(i).map_err(|e| e.to_string())?;
         entries.push(Entry { index: i, name: f.name().to_string(), size: f.size(), is_dir: f.is_dir() });
     }
-    Ok((entries, total > MAX_ENTRIES))
+    Ok((entries, total > crate::limits::count(MAX_ENTRIES)))
 }
 
 fn extract_zip(path: &Path, entry: &Entry, out: &Path) -> Result<(), String> {
@@ -128,7 +141,8 @@ fn extract_zip(path: &Path, entry: &Entry, out: &Path) -> Result<(), String> {
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let mut item = zip.by_index(entry.index).map_err(|e| e.to_string())?;
     let mut dest = File::create(out).map_err(|e| e.to_string())?;
-    io::copy(&mut (&mut item).take(MAX_EXTRACT), &mut dest).map_err(|e| e.to_string())?;
+    let limit = crate::limits::bytes(MAX_EXTRACT);
+    io::copy(&mut (&mut item).take(limit), &mut dest).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -140,10 +154,10 @@ fn list_7z(path: &Path) -> Result<(Vec<Entry>, bool), String> {
     let entries = files
         .iter()
         .enumerate()
-        .take(MAX_ENTRIES)
+        .take(crate::limits::count(MAX_ENTRIES))
         .map(|(i, f)| Entry { index: i, name: f.name().to_string(), size: f.size(), is_dir: f.is_directory() })
         .collect();
-    Ok((entries, files.len() > MAX_ENTRIES))
+    Ok((entries, files.len() > crate::limits::count(MAX_ENTRIES)))
 }
 
 fn extract_7z(path: &Path, entry: &Entry, out: &Path) -> Result<(), String> {
@@ -156,7 +170,8 @@ fn extract_7z(path: &Path, entry: &Entry, out: &Path) -> Result<(), String> {
         .for_each_entries(|_item, data| {
             if position == target {
                 let mut dest = File::create(out)?;
-                io::copy(&mut data.take(MAX_EXTRACT), &mut dest)?;
+                let limit = crate::limits::bytes(MAX_EXTRACT);
+                io::copy(&mut data.take(limit), &mut dest)?;
                 found = true;
                 return Ok(false); // stop
             }
@@ -181,7 +196,7 @@ fn list_rar(path: &Path) -> Result<(Vec<Entry>, bool), String> {
     let mut entries = Vec::new();
     let mut truncated = false;
     for (i, header) in archive.enumerate() {
-        if i >= MAX_ENTRIES {
+        if i >= crate::limits::count(MAX_ENTRIES) {
             truncated = true;
             break;
         }

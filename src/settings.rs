@@ -12,6 +12,10 @@ static DESKTOP: AtomicBool = AtomicBool::new(true);
 static EXPLORER: AtomicBool = AtomicBool::new(true);
 /// Preview windows without the status bar under the content.
 static HIDE_STATUS_BAR: AtomicBool = AtomicBool::new(false);
+/// Folders open straight in the folder view (skipping the macOS-style folder card).
+static DIRECT_FOLDER: AtomicBool = AtomicBool::new(false);
+/// Bypass app-defined file, decode, and preview memory limits.
+static NO_MEMORY_LIMIT: AtomicBool = AtomicBool::new(false);
 /// The folder that was put on the PATH last time (so a moved portable folder replaces the old entry).
 static PATH_ENTRY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -64,6 +68,8 @@ pub fn load() {
                     have_split_keys = true;
                 }
                 "hide_status_bar" => HIDE_STATUS_BAR.store(on, Ordering::Relaxed),
+                "direct_folder" => DIRECT_FOLDER.store(on, Ordering::Relaxed),
+                "no_memory_limit" => NO_MEMORY_LIMIT.store(on, Ordering::Relaxed),
                 "path_entry" => {
                     if let Ok(mut entry) = PATH_ENTRY.lock() {
                         *entry = value.trim().to_string();
@@ -84,12 +90,14 @@ pub fn load() {
 fn save() {
     if let Some(path) = file() {
         let text = format!(
-            "always_pin={}\nenabled={}\nenable_desktop={}\nenable_explorer={}\nhide_status_bar={}\npath_entry={}\n",
+            "always_pin={}\nenabled={}\nenable_desktop={}\nenable_explorer={}\nhide_status_bar={}\ndirect_folder={}\nno_memory_limit={}\npath_entry={}\n",
             always_pin(),
             enabled(),
             desktop_enabled(),
             explorer_enabled(),
             hide_status_bar(),
+            direct_folder(),
+            no_memory_limit(),
             path_entry()
         );
         let _ = std::fs::write(path, text);
@@ -151,5 +159,23 @@ pub fn set_path_entry(folder: String) {
     if let Ok(mut entry) = PATH_ENTRY.lock() {
         *entry = folder;
     }
+    save();
+}
+
+pub fn direct_folder() -> bool {
+    DIRECT_FOLDER.load(Ordering::Relaxed)
+}
+
+pub fn set_direct_folder(on: bool) {
+    DIRECT_FOLDER.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn no_memory_limit() -> bool {
+    NO_MEMORY_LIMIT.load(Ordering::Relaxed)
+}
+
+pub fn set_no_memory_limit(on: bool) {
+    NO_MEMORY_LIMIT.store(on, Ordering::Relaxed);
     save();
 }

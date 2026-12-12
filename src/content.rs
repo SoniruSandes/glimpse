@@ -13,6 +13,7 @@ use eframe::egui::{self, pos2, text::LayoutJob, vec2, Align2, Color32, FontId, R
 use egui_extras::{Column, TableBuilder};
 
 use crate::{
+    adobe,
     aep::{self, AepInfo},
     highlight,
     appinfo::{self, AppInfo},
@@ -33,8 +34,8 @@ use crate::{
 
 const MAX_TEXT_BYTES: u64 = 1 << 20; // 1 MiB
 const MAX_TEXT_LINES: usize = 20_000;
-const MAX_IMAGE_SIDE: u32 = 4096;
-const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff"];
+pub(crate) const MAX_IMAGE_SIDE: u32 = 4096;
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "apng"];
 
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -57,15 +58,26 @@ pub fn human_size(bytes: u64) -> String {
 
 pub enum Loaded {
     Image(egui::ColorImage),
+    /// "No memory limit": a picture bigger than one texture. `overview` is what shows at fit size; `full` (every
+    /// pixel, kept in memory) is cut into tiles that are sent to the graphics card only while zoomed in on them.
+    ImageTiled { overview: egui::ColorImage, full: Arc<egui::ColorImage> },
     Text { lines: Vec<String>, truncated: bool, hl: Colors },
     Html { path: PathBuf, lines: Vec<String>, truncated: bool, hl: Colors },
     Markdown { path: PathBuf, doc: markdown::MdDoc, lines: Vec<String>, truncated: bool, hl: Colors },
     Pdf(PdfLoaded),
     PdfLocked { path: PathBuf },
     Folder(FolderListing),
+    /// A folder shown as a card (icon, item count, size, date) before browsing it.
+    FolderCard(FolderListing),
+    /// An archive (zip, rar, 7z...) shown as a card first, like a folder.
+    ArchiveCard(Listing),
     Table(Vec<Sheet>),
+    /// A SQLite database.
+    Db(crate::db::Database),
+    Torrent(crate::torrent::Torrent),
+    Font(crate::fontview::FontInfo),
     Doc(Vec<Block>),
-    Slides(Vec<Slide>),
+    Slides(Vec<Slide>, PathBuf),
     Archive(Listing),
     Media {
         path: PathBuf,
@@ -77,6 +89,10 @@ pub enum Loaded {
     BigModel { path: PathBuf, size: u64 },
     App(Box<AppInfo>),
     Aep(Box<AepInfo>),
+    /// Any other content plus a side panel of what is inside the document (Photoshop layers, fonts, swatches).
+    WithSide { inner: Box<Loaded>, side: Box<adobe::Side> },
+    /// A Premiere Pro project.
+    Prproj(Box<adobe::prproj::Project>),
     /// An image together with the other images in its folder (Left/Right to browse).
     Gallery { first: Box<Loaded>, files: Vec<PathBuf>, index: usize },
     Unsupported(String),
@@ -101,6 +117,10 @@ pub fn load(path: &Path, ctx: &egui::Context) -> Loaded {
         .unwrap_or_default();
     let ext = ext.as_str();
 
+    // An animated GIF / PNG / WebP plays by itself (looping), in a window with the picture's shape: it goes to the player.
+    if matches!(ext, "gif" | "png" | "apng" | "webp") && crate::anim::is_animated(path, ext) {
+        return Loaded::Media { path: path.to_path_buf(), video: true };
+    }
     if IMAGE_EXTS.contains(&ext) {
         return load_image(path);
     }
@@ -116,6 +136,20 @@ pub fn load(path: &Path, ctx: &egui::Context) -> Loaded {
     }
     if model::MODEL_EXTS.contains(&ext) {
         return load_model(path, ext);
+    }
+    // Photoshop, Illustrator, InDesign, Premiere Pro and the Adobe packages (see adobe/mod.rs).
+    if let Some(loaded) = adobe::load(path, ext, ctx) {
+        return loaded;
+    }
+    // SQLite databases (.db, .sqlite ...). A ".db" that is something else (Thumbs.db ...) carries on to the fallbacks.
+    if crate::db::EXTS.contains(&ext) && crate::db::is_sqlite(path) {
+        return failed(crate::db::Database::open(path), Loaded::Db);
+    }
+    if crate::fontview::EXTS.contains(&ext) {
+        return failed(crate::fontview::FontInfo::open(path), Loaded::Font);
+    }
+    if crate::torrent::EXTS.contains(&ext) {
+        return failed(crate::torrent::Torrent::open(path), Loaded::Torrent);
     }
     match ext {
         "pdf" => load_pdf(path, ctx, None),
@@ -133,9 +167,8 @@ pub fn load(path: &Path, ctx: &egui::Context) -> Loaded {
         "aep" => failed(aep::load(path), |i| Loaded::Aep(Box::new(i))),
         "exe" => failed(appinfo::load(path), |i| Loaded::App(Box::new(i))),
         "lnk" => load_lnk(path, ctx),
-        "psb" => Loaded::Unsupported("Photoshop Large Document (.psb) isn't supported yet.".into()),
         "docx" | "docm" => failed(office::load_docx(path), Loaded::Doc),
-        "pptx" | "pptm" => failed(office::load_pptx(path), Loaded::Slides),
+        "pptx" | "pptm" => failed(office::load_pptx(path), |slides| Loaded::Slides(slides, path.to_path_buf())),
         "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" => failed(office::load_workbook(path), Loaded::Table),
         "csv" | "tsv" => failed(office::load_csv(path, ext == "tsv"), Loaded::Table),
         "svg" | "svgz" => load_svg(path),
@@ -183,7 +216,7 @@ fn load_lnk(path: &Path, ctx: &egui::Context) -> Loaded {
 /// 3D models. If an .obj/.stl/.ply turns out not to be a model (e.g. a compiled Windows .obj), fall back to text.
 fn load_model(path: &Path, ext: &str) -> Loaded {
     if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > model::CONFIRM_BYTES && meta.len() <= model::MAX_FILE_BYTES {
+        if !crate::limits::unlimited() && meta.len() > model::CONFIRM_BYTES && meta.len() <= model::MAX_FILE_BYTES {
             return Loaded::BigModel { path: path.to_path_buf(), size: meta.len() };
         }
     }
@@ -201,7 +234,9 @@ fn load_model_now(path: &Path, ext: &str) -> Loaded {
     }
 }
 
-const GALLERY_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "svg", "svgz", "psd"];
+const GALLERY_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "svg", "svgz", "heic", "heif", "hif", "avif", "jxl", "dng", "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "orf", "rw2", "pef", "raf",
+];
 
 fn is_gallery_image(path: &Path) -> bool {
     path.extension()
@@ -250,6 +285,18 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// Like `load`, but an image opened from a folder also gets its sibling images (Left/Right to browse),
 /// like the Windows Photos app. Used for the file you press Space on, not for entries inside folder/archive views.
 pub fn load_top(path: &Path, ctx: &egui::Context) -> Loaded {
+    // A folder: the macOS-style card first, unless the tray option sends it straight to the folder view.
+    if path.is_dir() && !crate::settings::direct_folder() {
+        return failed(folder::list(path), Loaded::FolderCard);
+    }
+    // An archive: the same kind of card (with a zip icon), unless the tray option says "straight to the folder view".
+    if !crate::settings::direct_folder() {
+        if let Some(kind) = archive::card_kind(path) {
+            if let Ok(listing) = archive::list(path, kind) {
+                return Loaded::ArchiveCard(listing);
+            }
+        }
+    }
     let loaded = load(path, ctx);
     if !is_gallery_image(path) {
         return loaded;
@@ -305,7 +352,7 @@ fn load_svg(path: &Path) -> Loaded {
     }
 }
 
-fn load_pdf(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Loaded {
+pub(crate) fn load_pdf(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Loaded {
     match pdf::open(path, ctx, password) {
         Ok(p) => Loaded::Pdf(p),
         Err(PdfError::Locked) => Loaded::PdfLocked { path: path.to_path_buf() },
@@ -322,18 +369,18 @@ fn has_pdf_header(path: &Path) -> bool {
 
 /// Photoshop: the merged preview stored in the file (needs "Maximize Compatibility"), or, if that
 /// is blank, the visible layers flattened.
-fn load_psd(path: &Path) -> Loaded {
+pub(crate) fn load_psd(path: &Path) -> Loaded {
     const MAX_FILE_BYTES: u64 = 512 << 20;
     const MAX_PIXELS: u64 = 120_000_000;
     let result = (|| -> Result<egui::ColorImage, String> {
         let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-        if meta.len() > MAX_FILE_BYTES {
+        if meta.len() > crate::limits::bytes(MAX_FILE_BYTES) {
             return Err("PSD is too large to preview".into());
         }
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let doc = psd::Psd::from_bytes(&bytes).map_err(|e| format!("{e:?}"))?;
         let (w, h) = (doc.width(), doc.height());
-        if (w as u64) * (h as u64) > MAX_PIXELS {
+        if !crate::limits::pixels_ok(w as u64, h as u64, MAX_PIXELS) {
             return Err(format!("PSD is too large to preview ({w} × {h})"));
         }
         let mut rgba = doc.rgba();
@@ -345,9 +392,7 @@ fn load_psd(path: &Path) -> Loaded {
         }
         let buffer = image::RgbaImage::from_raw(w, h, rgba).ok_or("unexpected pixel data in PSD")?;
         let mut img = image::DynamicImage::ImageRgba8(buffer);
-        if img.width() > MAX_IMAGE_SIDE || img.height() > MAX_IMAGE_SIDE {
-            img = img.resize(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE, image::imageops::FilterType::Triangle);
-        }
+        img = crate::limits::fit(img, MAX_IMAGE_SIDE);
         let rgba = img.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
@@ -358,30 +403,72 @@ fn load_psd(path: &Path) -> Loaded {
     }
 }
 
+/// RGBA bytes -> egui pixels. An opaque picture keeps its buffer (egui's `Color32` is four bytes in r, g, b, a order,
+/// alignment 1), so a huge picture is not copied a second time; a picture with transparency is premultiplied as before.
+fn pixels_from_rgba(bytes: Vec<u8>, has_alpha: bool) -> Vec<egui::Color32> {
+    use std::mem::{align_of, size_of};
+    if !has_alpha
+        && size_of::<egui::Color32>() == 4
+        && align_of::<egui::Color32>() == 1
+        && bytes.len() % 4 == 0
+        && bytes.capacity() % 4 == 0
+    {
+        let mut bytes = std::mem::ManuallyDrop::new(bytes);
+        let (ptr, len, cap) = (bytes.as_mut_ptr(), bytes.len(), bytes.capacity());
+        // SAFETY: same allocation, same total byte size, element type has size 4 / align 1 and no invalid bit patterns.
+        return unsafe { Vec::from_raw_parts(ptr as *mut egui::Color32, len / 4, cap / 4) };
+    }
+    bytes.chunks_exact(4).map(|p| egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect()
+}
+
 fn load_image(path: &Path) -> Loaded {
-    let result = (|| -> Result<egui::ColorImage, Box<dyn std::error::Error>> {
-        let mut img = image::ImageReader::open(path)?.with_guessed_format()?.decode()?;
-        if img.width() > MAX_IMAGE_SIDE || img.height() > MAX_IMAGE_SIDE {
-            img = img.resize(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE, image::imageops::FilterType::Triangle);
+    let result = (|| -> Result<Loaded, Box<dyn std::error::Error>> {
+        let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+        if crate::limits::unlimited() {
+            // The decoder's own safety net (512 MiB of working memory) is what stopped big pictures here.
+            reader.no_limits();
         }
+        // Phone and camera photos are often stored sideways with an orientation tag (EXIF): turn the picture the
+        // way the tag says, like Windows Photos does. (A re-saved copy has no tag, which is why it looked right.)
+        let mut decoder = reader.into_decoder()?;
+        let orientation = image::ImageDecoder::orientation(&mut decoder).unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut img = image::DynamicImage::from_decoder(decoder)?;
+        img.apply_orientation(orientation);
+        let overview_side = MAX_IMAGE_SIDE.min(crate::limits::gpu_max_side());
+        if crate::limits::unlimited() && (img.width() > overview_side || img.height() > overview_side) {
+            // Keep every pixel: a reduced overview for fitting, the full picture in tiles for zooming.
+            let overview = img.resize(overview_side, overview_side, image::imageops::FilterType::Triangle).to_rgba8();
+            let overview = egui::ColorImage::from_rgba_unmultiplied([overview.width() as usize, overview.height() as usize], overview.as_raw());
+            let has_alpha = img.color().has_alpha();
+            let rgba = img.into_rgba8(); // consumes the decoded picture (no copy when it already is RGBA)
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let pixels = pixels_from_rgba(rgba.into_raw(), has_alpha);
+            return Ok(Loaded::ImageTiled { overview, full: Arc::new(egui::ColorImage { size, pixels }) });
+        }
+        let img = crate::limits::fit(img, MAX_IMAGE_SIDE);
         let rgba = img.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
-        Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+        Ok(Loaded::Image(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())))
     })();
     match result {
-        Ok(image) => Loaded::Image(image),
+        Ok(loaded) => loaded,
         Err(e) => Loaded::Failed(e.to_string()),
     }
 }
 
-fn load_text(path: &Path) -> Loaded {
+fn theme_needs_cjk(line: &str) -> bool {
+    crate::theme::needs_cjk(line)
+}
+
+pub(crate) fn load_text(path: &Path) -> Loaded {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) => return Loaded::Failed(e.to_string()),
     };
     let total = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut buf = Vec::new();
-    if let Err(e) = file.take(MAX_TEXT_BYTES).read_to_end(&mut buf) {
+    let text_limit = crate::limits::bytes(MAX_TEXT_BYTES);
+    if let Err(e) = file.take(text_limit).read_to_end(&mut buf) {
         return Loaded::Failed(e.to_string());
     }
 
@@ -394,15 +481,20 @@ fn load_text(path: &Path) -> Loaded {
         return Loaded::Unsupported("No preview for this file type yet".into());
     }
 
+    let line_limit = crate::limits::count(MAX_TEXT_LINES);
     let mut lines: Vec<String> = text
         .lines()
-        .take(MAX_TEXT_LINES + 1)
+        .take(line_limit)
         .map(|l| l.replace('\t', "    "))
         .collect();
-    let mut truncated = total > MAX_TEXT_BYTES;
-    if lines.len() > MAX_TEXT_LINES {
+    let mut truncated = total > crate::limits::bytes(MAX_TEXT_BYTES);
+    if lines.len() > crate::limits::count(MAX_TEXT_LINES) {
         lines.truncate(MAX_TEXT_LINES);
         truncated = true;
+    }
+    // The CJK fonts are loaded lazily for plain-text files: only when a line really needs them.
+    if lines.iter().any(|l| theme_needs_cjk(l)) {
+        crate::theme::ensure_heavy_fonts();
     }
     // Code files get colours (computed here, off the UI thread, so multi-line comments / strings work).
     let hl = highlight::language_for_path(path)
@@ -469,7 +561,7 @@ pub struct Chip {
     pub text: String,
 }
 
-fn chip(icon: &'static str, text: impl Into<String>) -> Chip {
+pub(crate) fn chip(icon: &'static str, text: impl Into<String>) -> Chip {
     Chip { icon, text: text.into() }
 }
 
@@ -483,7 +575,12 @@ pub enum Content {
     PdfLocked(Box<PdfLockView>),
     BigModel(Box<BigModelView>),
     Folder(Box<FolderView>),
+    FolderCard(Box<FolderCardView>),
+    ArchiveCard(Box<ArchiveCardView>),
     Table(TableView),
+    Db(Box<crate::db::DbView>),
+    Torrent(Box<crate::torrent::TorrentView>),
+    Font(Box<crate::fontview::FontView>),
     Doc(DocView),
     Slides(SlidesView),
     Archive(Box<ArchiveView>),
@@ -491,18 +588,25 @@ pub enum Content {
     Model(Box<ModelView>),
     App(Box<AppView>),
     Aep(Box<AepView>),
+    Side(Box<adobe::SideView>),
+    Prproj(Box<adobe::PrprojView>),
     Gallery(Box<GalleryView>),
     Unsupported(String),
     Failed(String),
 }
 
 impl Content {
-    fn from_loaded(ctx: &egui::Context, loaded: Loaded) -> Self {
+    pub(crate) fn from_loaded(ctx: &egui::Context, loaded: Loaded) -> Self {
         match loaded {
             Loaded::Image(img) => {
                 let size = img.size;
                 let tex = ctx.load_texture("preview", img, egui::TextureOptions::LINEAR);
-                Content::Image(ImageView { tex, size, zoom: 1.0, pan: egui::Vec2::ZERO, scale: 1.0 })
+                Content::Image(ImageView { tex, size, zoom: 1.0, pan: egui::Vec2::ZERO, scale: 1.0, full: None, tiles: HashMap::new() })
+            }
+            Loaded::ImageTiled { overview, full } => {
+                let size = full.size;
+                let tex = ctx.load_texture("preview", overview, egui::TextureOptions::LINEAR);
+                Content::Image(ImageView { tex, size, zoom: 1.0, pan: egui::Vec2::ZERO, scale: 1.0, full: Some(full), tiles: HashMap::new() })
             }
             Loaded::Text { lines, truncated, hl } => Content::Text { lines, truncated, hl, find: TextFind::default() },
             Loaded::Html { path, lines, truncated, hl } => Content::Html(Box::new(HtmlView::new(path, lines, truncated, hl))),
@@ -512,9 +616,14 @@ impl Content {
             Loaded::Pdf(p) => Content::Pdf(Box::new(PdfView::new(p))),
             Loaded::PdfLocked { path } => Content::PdfLocked(Box::new(PdfLockView::new(path))),
             Loaded::Folder(listing) => Content::Folder(Box::new(FolderView::new(ctx, listing))),
+            Loaded::FolderCard(listing) => Content::FolderCard(Box::new(FolderCardView::new(ctx, listing))),
+            Loaded::ArchiveCard(listing) => Content::ArchiveCard(Box::new(ArchiveCardView::new(listing))),
             Loaded::Table(sheets) => Content::Table(TableView::new(sheets)),
+            Loaded::Torrent(t) => Content::Torrent(Box::new(crate::torrent::TorrentView::new(t))),
+            Loaded::Font(f) => Content::Font(Box::new(crate::fontview::FontView::new(f))),
+            Loaded::Db(database) => Content::Db(Box::new(crate::db::DbView::new(ctx, database))),
             Loaded::Doc(blocks) => Content::Doc(DocView::new(blocks)),
-            Loaded::Slides(slides) => Content::Slides(SlidesView::new(slides)),
+            Loaded::Slides(slides, path) => Content::Slides(SlidesView::new(slides, path)),
             Loaded::Archive(listing) => Content::Archive(Box::new(ArchiveView::new(ctx, listing))),
             Loaded::Gallery { first, files, index } => {
                 Content::Gallery(Box::new(GalleryView::new(ctx, *first, files, index)))
@@ -526,7 +635,12 @@ impl Content {
             Loaded::Model(data) => Content::Model(Box::new(ModelView::new(*data))),
             Loaded::BigModel { path, size } => Content::BigModel(Box::new(BigModelView::new(path, size))),
             Loaded::App(info) => Content::App(Box::new(AppView::new(ctx, *info))),
-            Loaded::Aep(info) => Content::Aep(Box::new(AepView::new(*info))),
+            Loaded::Aep(info) => Content::Aep(Box::new(AepView::new(ctx, *info))),
+            Loaded::WithSide { inner, side } => {
+                let inner = Content::from_loaded(ctx, *inner);
+                Content::Side(Box::new(adobe::SideView::new(inner, *side)))
+            }
+            Loaded::Prproj(project) => Content::Prproj(Box::new(adobe::PrprojView::new(*project))),
             Loaded::Unsupported(msg) => Content::Unsupported(msg),
             Loaded::Failed(e) => Content::Failed(e),
         }
@@ -535,7 +649,11 @@ impl Content {
     /// Content that keeps running (sound, picture, GPU scene) and so must be dropped the moment the selection
     /// changes, rather than staying on screen while the next file loads.
     pub fn must_drop_on_change(&self) -> bool {
-        matches!(self, Content::Media(_) | Content::Model(_) | Content::BigModel(_) | Content::Loading)
+        match self {
+            Content::Prproj(p) => p.playing(),
+            Content::Side(s) => s.must_drop_on_change(),
+            _ => matches!(self, Content::Media(_) | Content::Model(_) | Content::BigModel(_) | Content::Loading),
+        }
     }
 
     /// The content sits next to a file list (folder / archive view) that owns the arrow keys.
@@ -545,9 +663,78 @@ impl Content {
         }
     }
 
-    /// The program card is a small window of its own: no footer.
+    /// The program card and the folder card are small windows of their own: no footer.
     pub fn hides_status_bar(&self) -> bool {
-        matches!(self, Content::App(_))
+        matches!(self, Content::App(_) | Content::FolderCard(_) | Content::ArchiveCard(_))
+    }
+
+    /// The folder card has no title bar of its own window controls.
+    pub fn is_folder_card(&self) -> bool {
+        matches!(self, Content::FolderCard(_) | Content::ArchiveCard(_))
+    }
+
+    /// The picture shown by an image view (cloned handle).
+    pub fn image_texture(&self) -> Option<egui::TextureHandle> {
+        match self {
+            Content::Image(v) => Some(v.tex.clone()),
+            _ => None,
+        }
+    }
+
+    /// Show another picture of the same document in an image view (zoom and pan stay).
+    pub fn set_image_texture(&mut self, tex: egui::TextureHandle) -> bool {
+        match self {
+            Content::Image(v) => {
+                v.tex = tex;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The Inspector (side panel of Photoshop / Illustrator / InDesign files): (is there one, is it open).
+    pub fn inspector(&self) -> Option<bool> {
+        match self {
+            Content::Side(s) if s.has_inspector() => Some(s.inspector_open()),
+            Content::Gallery(g) => g.current.content.inspector(),
+            _ => None,
+        }
+    }
+
+    /// A PDF: (is there a page thumbnail sidebar to toggle, is it open). Drives the title bar's hamburger button.
+    pub fn pdf_thumbs(&self) -> Option<bool> {
+        match self {
+            Content::Pdf(v) => Some(v.thumbs_open()),
+            Content::Side(s) => s.inner().pdf_thumbs(),
+            _ => None,
+        }
+    }
+
+    pub fn toggle_pdf_thumbs(&mut self) {
+        match self {
+            Content::Pdf(v) => v.toggle_thumbs(),
+            Content::Side(s) => s.inner_mut().toggle_pdf_thumbs(),
+            _ => {}
+        }
+    }
+
+    /// A Photoshop document: the title bar offers "Export as" for the whole picture.
+    pub fn can_export(&self) -> bool {
+        matches!(self, Content::Side(s) if s.can_export())
+    }
+
+    pub fn open_export(&mut self, ctx: &egui::Context) {
+        if let Content::Side(s) = self {
+            s.open_project_export(ctx);
+        }
+    }
+
+    pub fn toggle_inspector(&mut self) {
+        match self {
+            Content::Side(s) => s.toggle_inspector(),
+            Content::Gallery(g) => g.current.content.toggle_inspector(),
+            _ => {}
+        }
     }
 
     /// Extra controls at the right end of the status bar (the texture menu of a 3D model, also when the model
@@ -555,6 +742,7 @@ impl Content {
     pub fn footer_ui(&mut self, ui: &mut egui::Ui) {
         match self {
             Content::Model(m) => m.footer_ui(ui),
+            Content::Table(t) => t.footer_ui(ui),
             Content::Archive(a) => {
                 if let Some(pane) = a.child.as_mut() {
                     pane.content.footer_ui(ui);
@@ -569,10 +757,38 @@ impl Content {
         }
     }
 
+    /// The player, when this content is audio or video (for the status bar menus).
+    pub fn media_mut(&mut self) -> Option<&mut MediaView> {
+        match self {
+            Content::Media(m) => Some(&mut **m),
+            _ => None,
+        }
+    }
+
+    /// The content is a video (full screen is offered for it).
+    pub fn is_video(&self) -> bool {
+        match self {
+            Content::Media(m) => m.is_video(),
+            _ => false,
+        }
+    }
+
+    /// A video is playing in this content (directly, or in a file previewed inside a folder / archive).
+    pub fn playing_video(&self) -> bool {
+        match self {
+            Content::Media(m) => m.playing_video(),
+            Content::Archive(a) => a.child.as_ref().map_or(false, |p| p.content.playing_video()),
+            Content::Folder(f) => f.child.as_ref().map_or(false, |p| p.content.playing_video()),
+            _ => false,
+        }
+    }
+
     /// A native dialog is open (the window must not close itself because it lost focus).
     pub fn modal_busy(&self) -> bool {
         match self {
             Content::Model(m) => m.modal_busy(),
+            Content::Media(m) => m.dialog_open(),
+            Content::Side(s) => s.modal_busy(),
             Content::Archive(a) => a.child.as_ref().map_or(false, |p| p.content.modal_busy()),
             Content::Folder(f) => f.child.as_ref().map_or(false, |p| p.content.modal_busy()),
             _ => false,
@@ -599,6 +815,19 @@ impl Content {
     pub fn window_hint(&self) -> Option<WindowHint> {
         match self {
             Content::Media(m) => m.window_hint(),
+            // A presentation: a window with the slides' shape (no bars above and below the slide).
+            Content::Slides(s) => s.size.map(|(w, h)| WindowHint::Video { w, h, extra_w: 0.0 }),
+            // Pictures: a window with the picture's shape (never for a 1-pixel-wide sliver or a huge banner).
+            Content::Image(v) if v.size[0] > 0 && v.size[1] > 0 => {
+                Some(WindowHint::Video { w: v.size[0] as f32, h: v.size[1] as f32, extra_w: 0.0 })
+            }
+            // A picture with an Inspector that is open from the start: the panel gets its own room.
+            Content::Side(s) => s.window_hint(),
+            Content::Gallery(g) => g.current.content.window_hint(),
+            // A PDF keeps the normal window size (no shape-to-page sizing).
+            Content::FolderCard(_) | Content::ArchiveCard(_) => Some(WindowHint::FolderCard),
+            Content::Archive(a) if a.from_card => Some(WindowHint::Browser),
+            Content::Folder(f) if f.from_card => Some(WindowHint::Browser),
             _ => None,
         }
     }
@@ -631,12 +860,17 @@ impl Content {
             Content::PdfLocked(_) => vec![chip(icons::LOCK, "Password required")],
             Content::BigModel(_) => vec![chip(icons::WARNING, "Large file")],
             Content::Table(t) => t.chips(),
+            Content::Db(d) => d.chips(),
+            Content::Torrent(t) => t.chips(),
+            Content::Font(f) => f.chips(),
             Content::Doc(d) => vec![chip(icons::FILE_TEXT, format!("~{} pages", d.page_count()))],
             Content::Slides(s) => vec![chip(icons::PRESENTATION_CHART, format!("{} slides", s.slides.len()))],
             Content::Media(m) => vec![chip(icons::CLOCK, m.status())],
             Content::Model(m) => m.chips().into_iter().map(|(icon, text)| chip(icon, text)).collect(),
             Content::App(a) => a.chips(),
             Content::Aep(a) => a.chips(),
+            Content::Side(s) => s.chips(),
+            Content::Prproj(p) => p.chips(),
             Content::Gallery(g) => g.current.content.chips(),
             Content::Archive(a) => {
                 let mut chips = vec![chip(
@@ -669,7 +903,9 @@ impl Content {
             Content::Html(html) => html.find_open(),
             Content::Markdown(md) => md.find_open(),
             Content::Pdf(pdf) => pdf.find.open,
+            Content::Side(side) => side.find_open(),
             Content::Table(table) => table.find.open,
+            Content::Db(db) => db.find.open,
             Content::Doc(doc) => doc.find.open,
             Content::Slides(slides) => slides.find.open,
             Content::Folder(folder) => folder.child.as_ref().map_or(false, |c| c.content.find_open()),
@@ -702,7 +938,22 @@ impl Content {
                 }
             }
             Content::Folder(folder) => folder.ui(ui),
+            Content::ArchiveCard(card) => {
+                // Clicking the archive replaces the card with the browsing view.
+                if let Some(content) = card.ui(ui) {
+                    *self = content;
+                }
+            }
+            Content::FolderCard(card) => {
+                // Clicking the folder replaces the card with the browsing view.
+                if let Some(content) = card.ui(ui) {
+                    *self = content;
+                }
+            }
             Content::Table(table) => table.ui(ui),
+            Content::Db(db) => db.ui(ui),
+            Content::Torrent(t) => t.ui(ui),
+            Content::Font(f) => f.ui(ui),
             Content::Doc(doc) => doc.ui(ui),
             Content::Slides(slides) => slides.ui(ui),
             Content::Archive(archive) => archive.ui(ui),
@@ -710,6 +961,8 @@ impl Content {
             Content::Model(model) => model.ui(ui),
             Content::App(app) => app.ui(ui),
             Content::Aep(aep) => aep.ui(ui),
+            Content::Side(side) => side.ui(ui),
+            Content::Prproj(project) => project.ui(ui),
             Content::Gallery(gallery) => gallery.ui(ui),
             Content::Unsupported(msg) => notice(ui, icons::FILE, Color32::from_gray(150), msg, None),
             Content::Failed(error) => notice(
@@ -764,16 +1017,72 @@ pub struct ImageView {
     pan: egui::Vec2,
     /// Actual on-screen scale relative to the image's pixels (for the footer).
     scale: f32,
+    /// Every pixel of a picture too big for one texture (`tex` is then a reduced overview).
+    full: Option<Arc<egui::ColorImage>>,
+    /// Tiles of `full` that are on the graphics card right now (only the ones in view).
+    tiles: HashMap<(usize, usize), egui::TextureHandle>,
 }
+
+/// Side of one tile of a big picture, in pixels.
+const TILE: usize = 2048;
 
 const MIN_ZOOM: f32 = 0.2;
 const MAX_SCALE: f32 = 32.0;
 
 impl ImageView {
+    /// Zoomed in on a big picture: draw the real pixels of the visible tiles over the overview.
+    fn paint_tiles(&mut self, ui: &egui::Ui, painter: &egui::Painter, view: Rect, image_rect: Rect) {
+        let Some(full) = self.full.clone() else { return };
+        let overview_scale = self.tex.size()[0] as f32 / self.size[0] as f32; // overview pixels per real pixel
+        if self.scale <= overview_scale * 1.02 {
+            self.tiles.clear(); // the overview is sharp enough: give the graphics memory back
+            return;
+        }
+        let [w, h] = full.size;
+        let (cols, rows) = (w.div_ceil(TILE), h.div_ceil(TILE));
+        let k = self.scale; // screen points per picture pixel
+        let mut visible = Vec::new();
+        for ty in 0..rows {
+            for tx in 0..cols {
+                let (x0, y0) = (tx * TILE, ty * TILE);
+                let (x1, y1) = ((x0 + TILE).min(w), (y0 + TILE).min(h));
+                let r = Rect::from_min_max(
+                    image_rect.min + vec2(x0 as f32 * k, y0 as f32 * k),
+                    image_rect.min + vec2(x1 as f32 * k, y1 as f32 * k),
+                );
+                if r.intersects(view) {
+                    visible.push((tx, ty, x0, y0, x1, y1, r));
+                }
+            }
+        }
+        self.tiles.retain(|key, _| visible.iter().any(|v| (v.0, v.1) == *key));
+        let mut made = 0;
+        for (tx, ty, x0, y0, x1, y1, r) in visible {
+            if !self.tiles.contains_key(&(tx, ty)) {
+                if made >= 3 {
+                    ui.ctx().request_repaint(); // a few per frame, so zooming stays smooth
+                    continue;
+                }
+                made += 1;
+                let (tw, th) = (x1 - x0, y1 - y0);
+                let mut pixels = Vec::with_capacity(tw * th);
+                for y in y0..y1 {
+                    pixels.extend_from_slice(&full.pixels[y * w + x0..y * w + x1]);
+                }
+                let tile = egui::ColorImage { size: [tw, th], pixels };
+                self.tiles.insert((tx, ty), ui.ctx().load_texture(format!("tile-{tx}-{ty}"), tile, egui::TextureOptions::LINEAR));
+            }
+            if let Some(t) = self.tiles.get(&(tx, ty)) {
+                // 0.5 pt of overlap hides hairline gaps between neighbouring tiles.
+                painter.image(t.id(), r.expand(0.5), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        let tex_size = self.tex.size_vec2();
+        let tex_size = if self.full.is_some() { vec2(self.size[0] as f32, self.size[1] as f32) } else { self.tex.size_vec2() };
         // Never upscale small images when "fitting".
         let fit = (rect.width() / tex_size.x).min(rect.height() / tex_size.y).min(1.0);
         let hovered = ui.rect_contains_pointer(rect);
@@ -847,6 +1156,7 @@ impl ImageView {
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             Color32::WHITE,
         );
+        self.paint_tiles(ui, &painter, rect, image_rect);
         if (self.zoom - 1.0).abs() > 0.01 {
             painter.text(
                 rect.right_bottom() - vec2(10.0, 8.0),
@@ -1005,9 +1315,27 @@ pub(crate) fn text_ui(ui: &mut egui::Ui, lines: &[String], hl: Option<&highlight
 const PAGE_GAP: f32 = 10.0;
 const MAX_CACHED_PAGES: usize = 12;
 
+/// Dark pages for PDFs (on by default): the luminance is flipped, hues are kept.
+static PDF_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn darken(image: &mut egui::ColorImage) {
+    for p in image.pixels.iter_mut() {
+        let [r, g, b, a] = p.to_array();
+        // Page renders are opaque, so premultiplied and straight alpha are the same here.
+        let l = (r as i32 * 77 + g as i32 * 151 + b as i32 * 28) >> 8;
+        let shift = 255 - 2 * l;
+        let f = |c: u8| (c as i32 + shift).clamp(0, 255) as u8;
+        // Slightly soft: pure black paper is hard on the eyes.
+        let lift = |c: u8| (c as u32 * 232 / 255) as u8 + 16;
+        *p = egui::Color32::from_rgba_premultiplied(lift(f(r)), lift(f(g)), lift(f(b)), a);
+    }
+}
+
 pub struct PdfView {
     page_count: u32,
     /// Height / width per page (page 0 is exact, the rest are filled in by the worker).
+    /// Shape of page 1, for the window.
+    first_aspect: f32,
     aspects: Vec<f32>,
     textures: HashMap<u32, egui::TextureHandle>,
     last_requested: Vec<u32>,
@@ -1028,12 +1356,29 @@ pub struct PdfView {
     searching: bool,
     scroll_hit: Option<usize>,
     view_h: f32,
+    /// Page thumbnail sidebar: hidden every time a PDF is opened, shown with the title bar's hamburger button.
+    thumbs_open: bool,
+    thumbs: HashMap<u32, egui::TextureHandle>,
+    /// The pages whose thumbnails were last asked for (so the same list isn't sent every frame).
+    thumb_requested: Vec<u32>,
+    /// A thumbnail was clicked: scroll the pages to it.
+    goto_page: Option<u32>,
+    /// The page the sidebar was last scrolled to follow, and its current scroll offset.
+    thumb_followed: Option<u32>,
+    thumb_offset: f32,
 }
+
+/// Sidebar width, thumbnails kept in memory (older / farther ones are dropped), and spacing.
+const THUMB_PANEL_W: f32 = 168.0;
+const MAX_THUMBS: usize = 80;
+const THUMB_LABEL_H: f32 = 22.0;
+const THUMB_GAP: f32 = 10.0;
 
 impl PdfView {
     fn new(p: PdfLoaded) -> Self {
         Self {
             page_count: p.page_count,
+            first_aspect: p.first_aspect,
             aspects: vec![p.first_aspect; p.page_count as usize],
             textures: HashMap::new(),
             last_requested: Vec::new(),
@@ -1051,6 +1396,12 @@ impl PdfView {
             searching: false,
             scroll_hit: None,
             view_h: 400.0,
+            thumbs_open: false,
+            thumbs: HashMap::new(),
+            thumb_requested: Vec::new(),
+            goto_page: None,
+            thumb_followed: None,
+            thumb_offset: 0.0,
         }
     }
 
@@ -1067,9 +1418,150 @@ impl PdfView {
         let _ = self.req_tx.send(PdfReq::Search { id: self.search_id, query: self.find.query.clone(), case: self.find.case });
     }
 
+    /// The PDF: pages, plus (when toggled from the title bar) the thumbnail sidebar with its own scrolling.
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::T) && !i.modifiers.any()) {
+            self.toggle_thumbs();
+        }
+        if !self.thumbs_open {
+            self.pages_ui(ui);
+            return;
+        }
+        let full = ui.max_rect();
+        let width = THUMB_PANEL_W.min(full.width() * 0.4);
+        let side_rect = Rect::from_min_max(full.min, pos2(full.min.x + width, full.max.y));
+        let main_rect = Rect::from_min_max(pos2(full.min.x + width + 1.0, full.min.y), full.max);
+        let mut side_ui = ui.new_child(egui::UiBuilder::new().max_rect(side_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        self.thumbs_ui(&mut side_ui);
+        let mut main_ui = ui.new_child(egui::UiBuilder::new().max_rect(main_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        self.pages_ui(&mut main_ui);
+    }
+
+    pub fn thumbs_open(&self) -> bool {
+        self.thumbs_open
+    }
+
+    pub fn toggle_thumbs(&mut self) {
+        self.thumbs_open = !self.thumbs_open;
+        self.thumb_followed = None;
+        if !self.thumbs_open {
+            // Closed: free the pictures and forget what was asked for.
+            self.thumbs.clear();
+            self.thumb_requested.clear();
+            let _ = self.req_tx.send(PdfReq::Thumbs(Vec::new()));
+        }
+    }
+
+    /// The sidebar: one small picture per page, lazily rendered (only the ones in view are asked for), scrolling by itself.
+    fn thumbs_ui(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, theme::BAR_FILL);
+        ui.painter().vline(rect.right() - 0.5, rect.y_range(), egui::Stroke::new(1.0, Color32::from_white_alpha(18)));
+        let thumb_w = (rect.width() - 36.0).clamp(70.0, 130.0);
+        let mut tops = Vec::with_capacity(self.aspects.len());
+        let mut y = THUMB_GAP;
+        for aspect in &self.aspects {
+            tops.push(y);
+            y += thumb_w * aspect.clamp(0.2, 5.0) + THUMB_LABEL_H + THUMB_GAP;
+        }
+        let total = y;
+        let current = self.current;
+        let hovering = ui.rect_contains_pointer(rect);
+
+        let mut area = egui::ScrollArea::vertical().id_salt("pdf_thumb_scroll").auto_shrink([false, false]);
+        // Follow the page being read (unless the pointer is in the sidebar: the user is browsing it).
+        if self.thumb_followed != Some(current) && !hovering {
+            if let Some(&top) = tops.get(current as usize) {
+                let item_h = thumb_w * self.aspects[current as usize].clamp(0.2, 5.0) + THUMB_LABEL_H;
+                let view = rect.height();
+                if top < self.thumb_offset || top + item_h > self.thumb_offset + view {
+                    area = area.vertical_scroll_offset((top - view / 3.0).max(0.0));
+                }
+            }
+            self.thumb_followed = Some(current);
+        }
+        let aspects = &self.aspects;
+        let thumbs = &self.thumbs;
+        let mut clicked: Option<u32> = None;
+        let mut wanted: Vec<u32> = Vec::new();
+        let output = area.show_viewport(ui, |ui, viewport| {
+            ui.set_height(total);
+            let origin = ui.min_rect().min;
+            let x0 = origin.x + ((ui.available_width() - thumb_w) / 2.0).max(0.0);
+            for (i, &top) in tops.iter().enumerate() {
+                let h = thumb_w * aspects[i].clamp(0.2, 5.0);
+                // Visible, or within about one screen (so thumbnails are ready when scrolled to).
+                if top + h < viewport.min.y - viewport.height() || top > viewport.max.y + viewport.height() {
+                    continue;
+                }
+                wanted.push(i as u32);
+                let img = Rect::from_min_size(pos2(x0, origin.y + top), vec2(thumb_w, h));
+                let item = Rect::from_min_max(pos2(img.left() - 4.0, img.top() - 4.0), pos2(img.right() + 4.0, img.bottom() + THUMB_LABEL_H));
+                let response = ui.interact(item, ui.id().with(("pdf_thumb", i)), Sense::click());
+                let selected = i as u32 == current;
+                if response.hovered() && !selected {
+                    ui.painter().rect_filled(item, 6.0, Color32::from_white_alpha(14));
+                }
+                match thumbs.get(&(i as u32)) {
+                    Some(tex) => {
+                        ui.painter().image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    None => {
+                        ui.painter().rect_filled(img, 2.0, Color32::from_gray(52));
+                    }
+                }
+                if selected {
+                    ui.painter().rect_stroke(img.expand(2.0), 3.0, egui::Stroke::new(2.0, theme::ACCENT));
+                }
+                ui.painter().text(
+                    pos2(img.center().x, img.bottom() + 12.0),
+                    Align2::CENTER_CENTER,
+                    format!("{}", i + 1),
+                    FontId::proportional(12.0),
+                    if selected { theme::ACCENT } else { Color32::from_gray(170) },
+                );
+                if response.clicked() {
+                    clicked = Some(i as u32);
+                }
+            }
+        });
+        self.thumb_offset = output.state.offset.y;
+        if let Some(page) = clicked {
+            self.goto_page = Some(page);
+            self.thumb_followed = Some(page);
+            ui.ctx().request_repaint();
+        }
+        // Ask only for what is missing, nearest the middle of the view first.
+        if wanted != self.thumb_requested {
+            let mid = (output.state.offset.y + rect.height() / 2.0).max(0.0);
+            let mut missing: Vec<u32> = wanted.iter().copied().filter(|p| !self.thumbs.contains_key(p)).collect();
+            missing.sort_by(|a, b| {
+                let da = (tops[*a as usize] - mid).abs();
+                let db = (tops[*b as usize] - mid).abs();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            self.thumb_requested = wanted;
+            let _ = self.req_tx.send(PdfReq::Thumbs(missing));
+        }
+    }
+
+    fn pages_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let area_rect = ui.max_rect();
+
+        // D switches between dark pages (white paper turned dark, colours kept) and the original white pages.
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::D) && !i.modifiers.any()) {
+            let now = !PDF_DARK.load(std::sync::atomic::Ordering::Relaxed);
+            PDF_DARK.store(now, std::sync::atomic::Ordering::Relaxed);
+            // Pages are drawn again in the new look.
+            self.textures.clear();
+            self.thumbs.clear();
+            self.thumb_requested.clear();
+            self.last_requested.clear();
+            self.stash.clear();
+            ctx.request_repaint();
+        }
 
         // Uploading a rendered page (~11 MB) to the GPU is the expensive part, so do at most ONE per frame and
         // ask for another frame if more are waiting. Doing several in one frame is what made scrolling stutter.
@@ -1115,7 +1607,26 @@ impl PdfView {
                         }
                     }
                 }
-                PdfMsg::Page(index, image) => {
+                PdfMsg::Thumb(index, mut image) => {
+                    if !self.thumbs_open {
+                        continue;
+                    }
+                    if PDF_DARK.load(std::sync::atomic::Ordering::Relaxed) {
+                        darken(&mut image);
+                    }
+                    let tex = ctx.load_texture(format!("pdf-thumb-{index}"), image, egui::TextureOptions::LINEAR);
+                    self.thumbs.insert(index, tex);
+                    // Keep memory low: drop the thumbnails farthest from the page being read.
+                    while self.thumbs.len() > MAX_THUMBS {
+                        let cur = self.current as i64;
+                        let Some(&far) = self.thumbs.keys().max_by_key(|&&k| (k as i64 - cur).abs()) else { break };
+                        self.thumbs.remove(&far);
+                    }
+                }
+                PdfMsg::Page(index, mut image) => {
+                    if PDF_DARK.load(std::sync::atomic::Ordering::Relaxed) {
+                        darken(&mut image);
+                    }
                     // A page that scrolled far away while it was rendering is not worth uploading.
                     if !self.last_requested.contains(&index) && self.textures.len() >= 4 {
                         continue;
@@ -1167,7 +1678,9 @@ impl PdfView {
         let (prev, next) = std::mem::take(&mut self.pager_clicks);
         let (k_prev, k_next, k_first, k_last) = page_keys(&ctx);
         let last_page = self.page_count - 1;
-        let goto = if next || k_next {
+        let goto = if let Some(page) = self.goto_page.take() {
+            Some(page.min(last_page))
+        } else if next || k_next {
             Some((self.current + 1).min(last_page))
         } else if prev || k_prev {
             Some(self.current.saturating_sub(1))
@@ -1324,6 +1837,20 @@ pub struct TableView {
     cell_hits: HashMap<(usize, usize), Vec<(usize, usize, usize)>>,
     cell_hits_sheet: usize,
     scroll_to: Option<usize>,
+    /// Row height in pixels (slider above the table).
+    row_h: f32,
+    /// Rows the user resized by hand: (sheet, row) -> height.
+    row_heights: HashMap<(usize, usize), f32>,
+    /// Per sheet: first cell of each merged range -> (rows, columns) it covers, and the other cells it hides.
+    merged: Vec<MergeMap>,
+    /// Column widths seen last frame (a merged cell spreads its text over several of them).
+    col_w: Vec<f32>,
+}
+
+#[derive(Default)]
+struct MergeMap {
+    heads: HashMap<(usize, usize), (usize, usize)>,
+    covered: HashSet<(usize, usize)>,
 }
 
 struct TableHit {
@@ -1348,14 +1875,35 @@ fn col_letter(mut n: usize) -> String {
 
 impl TableView {
     fn new(sheets: Vec<Sheet>) -> Self {
+        let merged = sheets
+            .iter()
+            .map(|sh| {
+                let mut m = MergeMap::default();
+                for &(r0, c0, r1, c1) in &sh.merges {
+                    m.heads.insert((r0, c0), (r1 - r0 + 1, c1 - c0 + 1));
+                    for r in r0..=r1 {
+                        for c in c0..=c1 {
+                            if (r, c) != (r0, c0) {
+                                m.covered.insert((r, c));
+                            }
+                        }
+                    }
+                }
+                m
+            })
+            .collect();
         Self {
             sheets,
+            merged,
+            col_w: Vec::new(),
             active: 0,
             find: FindBar::new(),
             hits: Vec::new(),
             cell_hits: HashMap::new(),
             cell_hits_sheet: 0,
             scroll_to: None,
+            row_h: 20.0,
+            row_heights: HashMap::new(),
         }
     }
 
@@ -1446,6 +1994,13 @@ impl TableView {
         if self.cell_hits_sheet != self.active && !self.hits.is_empty() {
             self.rebuild_cell_hits(); // another sheet tab was clicked
         }
+        let row_h = self.row_h;
+        let (active_sheet, heights) = (self.active, &self.row_heights);
+        let prev_w = self.col_w.clone();
+        let no_merges = MergeMap::default();
+        let merges = self.merged.get(self.active).unwrap_or(&no_merges);
+        let mut resize: Option<(usize, f32)> = None;
+        let mut reset_row: Option<usize> = None;
         let scroll_row = self.scroll_to.and_then(|k| self.hits.get(k)).map(|h| h.row);
         let scrolling = self.scroll_to.take().is_some();
         let (cell_hits, current) = (&self.cell_hits, self.find.current);
@@ -1455,6 +2010,7 @@ impl TableView {
             ui.centered_and_justified(|ui| ui.weak("(empty sheet)"));
             return;
         }
+        let mut col_w: Vec<f32> = vec![0.0; sheet.ncols];
 
         ui.push_id(("sheet", self.active), |ui| {
             egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
@@ -1476,18 +2032,53 @@ impl TableView {
                         });
                         for c in 0..sheet.ncols {
                             header.col(|ui| {
+                                col_w[c] = ui.max_rect().width();
                                 ui.strong(col_letter(sheet.col0 as usize + c));
                             });
                         }
                     })
                     .body(|body| {
-                        body.rows(20.0, sheet.rows.len(), |mut row| {
+                        let row_heights = (0..sheet.rows.len()).map(|r| heights.get(&(active_sheet, r)).copied().unwrap_or(row_h));
+                        body.heterogeneous_rows(row_heights, |mut row| {
                             let r = row.index();
+                            let this_h = heights.get(&(active_sheet, r)).copied().unwrap_or(row_h);
+                            let cell_wrap = if this_h >= 36.0 { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Truncate };
                             row.col(|ui| {
                                 ui.weak((sheet.row0 as usize + r + 1).to_string());
+                                // Drag the bottom edge of the row number to change that row's height (double-click: back to normal).
+                                let cell = ui.max_rect();
+                                let edge = Rect::from_min_max(pos2(cell.left(), cell.bottom() - 4.0), pos2(cell.right(), cell.bottom() + 2.0));
+                                let grip = ui.interact(edge, ui.id().with(("row_edge", r)), Sense::click_and_drag());
+                                if grip.hovered() || grip.dragged() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                                    ui.painter().hline(cell.x_range(), cell.bottom() - 1.0, egui::Stroke::new(2.0, theme::ACCENT));
+                                }
+                                if grip.dragged() {
+                                    resize = Some((r, (this_h + grip.drag_delta().y).clamp(14.0, 400.0)));
+                                }
+                                if grip.double_clicked() {
+                                    reset_row = Some(r);
+                                }
                             });
                             for c in 0..sheet.ncols {
                                 row.col(|ui| {
+                                    if merges.covered.contains(&(r, c)) {
+                                        return; // part of a merged cell: its first cell shows the text
+                                    }
+                                    if let (Some(&(rows, cols)), Some(value)) = (merges.heads.get(&(r, c)), sheet.rows[r].get(c)) {
+                                        // A merged cell: one box over all its columns, the text spread across it.
+                                        let cell = ui.max_rect();
+                                        let width: f32 = (c..(c + cols).min(sheet.ncols)).map(|k| prev_w.get(k).copied().filter(|w| *w > 0.0).unwrap_or(120.0)).sum();
+                                        let clip = Rect::from_min_max(pos2(cell.left(), ui.clip_rect().top()), pos2(cell.left() + width, ui.clip_rect().bottom()));
+                                        let p = ui.painter().with_clip_rect(clip);
+                                        p.rect_filled(Rect::from_min_size(cell.min, vec2(width, cell.height())), 0.0, Color32::from_white_alpha(12));
+                                        let color = ui.visuals().text_color();
+                                        let wrap = if this_h >= 36.0 || rows > 1 { (width - 10.0).max(20.0) } else { f32::INFINITY };
+                                        let galley = p.layout(value.clone(), TextStyle::Body.resolve(ui.style()), color, wrap);
+                                        let y = if galley.size().y + 4.0 >= cell.height() { cell.top() + 2.0 } else { cell.center().y - galley.size().y / 2.0 };
+                                        p.galley(pos2(cell.left() + 4.0, y), galley, color);
+                                        return;
+                                    }
                                     if let Some(value) = sheet.rows[r].get(c) {
                                         let list = if marking { cell_hits.get(&(r, c)) } else { None };
                                         match list {
@@ -1504,14 +2095,14 @@ impl TableView {
                                                 );
                                                 let response = ui.add(
                                                     egui::Label::new(find::mark_job(job, &ranges, cur))
-                                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                                                        .wrap_mode(cell_wrap),
                                                 );
                                                 if scrolling && cur.is_some() {
                                                     response.scroll_to_me(Some(egui::Align::Center)); // sideways too
                                                 }
                                             }
                                             None => {
-                                                ui.add(egui::Label::new(value).wrap_mode(egui::TextWrapMode::Truncate));
+                                                ui.add(egui::Label::new(value).wrap_mode(cell_wrap));
                                             }
                                         }
                                     }
@@ -1521,6 +2112,37 @@ impl TableView {
                     });
             });
         });
+        if col_w.iter().any(|w| *w > 0.0) {
+            self.col_w = col_w;
+        }
+        if let Some((r, h)) = resize {
+            self.row_heights.insert((self.active, r), h);
+        }
+        if let Some(r) = reset_row {
+            self.row_heights.remove(&(self.active, r));
+        }
+    }
+
+    /// Status bar (right end): the height of all rows. Single rows are resized by dragging their number.
+    /// Everything has a fixed place: the reset icon's room is always kept (empty when there is nothing to reset), and the
+    /// "NN px" text has a fixed width, so the slider never moves while it is dragged.
+    fn footer_ui(&mut self, ui: &mut egui::Ui) {
+        let changed = (self.row_h - 20.0).abs() > 0.5 || !self.row_heights.is_empty();
+        let slot = vec2(30.0, 22.0);
+        if changed {
+            let reset = egui::Button::new(theme::icon_text(icons::ARROW_COUNTER_CLOCKWISE, 16.0)).min_size(slot).frame(false);
+            if ui.add(reset).on_hover_text("Reset the row height").clicked() {
+                self.row_h = 20.0;
+                self.row_heights.clear();
+            }
+        } else {
+            ui.allocate_space(slot);
+        }
+        ui.allocate_ui_with_layout(vec2(46.0, 22.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(format!("{} px", self.row_h as i32)).size(12.5).color(Color32::from_gray(170)));
+        });
+        ui.add(egui::Slider::new(&mut self.row_h, 16.0..=120.0).integer().show_value(false).trailing_fill(true));
+        ui.label(egui::RichText::new("Row height").size(12.5).color(Color32::from_gray(150)));
     }
 }
 
@@ -1714,7 +2336,12 @@ impl DocView {
                                 ui.add_space(8.0);
                                 let (ranges, cur) = marks_of(i, None, 0);
                                 if ranges.is_empty() {
-                                    ui.label(RichText::new(text).size(size).strong());
+                                    if theme::shaped::needs_shaping(text) {
+                                        let color = ui.visuals().strong_text_color();
+                                        theme::shaped::label(ui, text, size, color, true, None);
+                                    } else {
+                                        ui.label(RichText::new(text).size(size).strong());
+                                    }
                                 } else {
                                     let color = ui.visuals().strong_text_color();
                                     find::label(ui, text, FontId::proportional(size), color, &ranges, cur);
@@ -1723,7 +2350,12 @@ impl DocView {
                             Block::Para(text) => {
                                 let (ranges, cur) = marks_of(i, None, 0);
                                 if ranges.is_empty() {
-                                    ui.label(text);
+                                    if theme::shaped::needs_shaping(text) {
+                                        let (size, color) = (TextStyle::Body.resolve(ui.style()).size, ui.visuals().text_color());
+                                        theme::shaped::label(ui, text, size, color, false, None);
+                                    } else {
+                                        ui.label(text);
+                                    }
                                 } else {
                                     let (font, color) = (TextStyle::Body.resolve(ui.style()), ui.visuals().text_color());
                                     find::label(ui, text, font, color, &ranges, cur);
@@ -1732,7 +2364,12 @@ impl DocView {
                             Block::Bullet(text) => {
                                 let (ranges, cur) = marks_of(i, None, BULLET.len());
                                 if ranges.is_empty() {
-                                    ui.label(format!("{BULLET}{text}"));
+                                    if theme::shaped::needs_shaping(text) {
+                                        let (size, color) = (TextStyle::Body.resolve(ui.style()).size, ui.visuals().text_color());
+                                        theme::shaped::label(ui, &format!("{BULLET}{text}"), size, color, false, None);
+                                    } else {
+                                        ui.label(format!("{BULLET}{text}"));
+                                    }
                                 } else {
                                     let (font, color) = (TextStyle::Body.resolve(ui.style()), ui.visuals().text_color());
                                     find::label(ui, &format!("{BULLET}{text}"), font, color, &ranges, cur);
@@ -1744,7 +2381,13 @@ impl DocView {
                                         for (c, cell) in row.iter().enumerate() {
                                             let (ranges, cur) = marks_of(i, Some((r, c)), 0);
                                             if ranges.is_empty() {
-                                                ui.label(cell);
+                                                if theme::shaped::needs_shaping(cell) {
+                                                    let (size, color) =
+                                                        (TextStyle::Body.resolve(ui.style()).size, ui.visuals().text_color());
+                                                    theme::shaped::label(ui, cell, size, color, false, Some(320.0));
+                                                } else {
+                                                    ui.label(cell);
+                                                }
                                             } else {
                                                 let (font, color) =
                                                     (TextStyle::Body.resolve(ui.style()), ui.visuals().text_color());
@@ -1792,6 +2435,10 @@ pub struct SlidesView {
     /// Find (Ctrl+F)
     pub find: FindBar,
     hits: Vec<SlideHit>,
+    /// The slides as pictures (colours, shapes, images), made on a worker thread.
+    renderer: office::pptx_svg::Renderer,
+    /// Size of the slides in points: the window takes their shape.
+    size: Option<(f32, f32)>,
 }
 
 struct SlideHit {
@@ -1802,8 +2449,18 @@ struct SlideHit {
 }
 
 impl SlidesView {
-    fn new(slides: Vec<Slide>) -> Self {
-        Self { slides, current: 0, last_flip: 0.0, pager_clicks: (false, false), find: FindBar::new(), hits: Vec::new() }
+    fn new(slides: Vec<Slide>, path: PathBuf) -> Self {
+        let size = office::pptx_svg::slide_size(&path);
+        Self {
+            slides,
+            current: 0,
+            last_flip: 0.0,
+            pager_clicks: (false, false),
+            find: FindBar::new(),
+            hits: Vec::new(),
+            renderer: office::pptx_svg::Renderer::new(path),
+            size,
+        }
     }
 
     fn search(&mut self) {
@@ -1890,8 +2547,44 @@ impl SlidesView {
         }
 
         let shown = self.current;
+
+        // The slide as it looks in PowerPoint. Until that picture is ready (or when it can't be made, or while Find
+        // has matches on this slide to show) the slide's plain text is shown instead.
+        self.renderer.poll(&ctx);
+        let ppp = ctx.pixels_per_point();
+        let avail = ui.available_size();
+        let px = (((avail.x.max(320.0) * ppp) / 256.0).ceil() * 256.0).clamp(768.0, 2560.0) as u32;
+        self.renderer.request(&ctx, shown, px);
+        let find_here = self.find.open && self.hits.iter().any(|h| h.slide == shown);
+        let picture = if find_here { None } else { self.renderer.get(shown, px) };
+        let drawn = picture.is_some();
+        if let Some((texture, size_pt)) = picture {
+            // Next and previous slides are prepared while this one is looked at.
+            if shown < last {
+                self.renderer.request(&ctx, shown + 1, px);
+            }
+            if shown > 0 {
+                self.renderer.request(&ctx, shown - 1, px);
+            }
+            // The slide fills the window (which has the slide's shape); if the window is resized it is centred.
+            let aspect = (size_pt.x / size_pt.y).max(0.1);
+            let (max_w, max_h) = (avail.x.max(100.0), avail.y.max(100.0));
+            let (w, h) = if max_w / aspect <= max_h { (max_w, max_w / aspect) } else { (max_h * aspect, max_h) };
+            ui.vertical_centered(|ui| {
+                ui.add_space(((avail.y - h) / 2.0).max(0.0));
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), egui::Sense::hover());
+                ui.painter().image(
+                    texture.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            });
+        }
+
         let slide = &self.slides[self.current];
         let side = ((ui.available_width() - 900.0) / 2.0).max(12.0);
+        if !drawn {
         egui::Frame::none()
             .fill(theme::CARD_FILL)
             .rounding(egui::Rounding::same(14.0))
@@ -1930,6 +2623,7 @@ impl SlidesView {
                     }
                 }
             });
+        }
 
         let (clicked_prev, clicked_next) = theme::floating_pager(
             &ctx,
@@ -1949,6 +2643,8 @@ impl SlidesView {
 // ---- archives ----
 
 pub struct ArchiveView {
+    /// Opened from the archive card: the window grows to the big browsing size.
+    from_card: bool,
     listing: Listing,
     selected: Option<usize>,
     child: Option<Box<Pane>>,
@@ -1957,7 +2653,7 @@ pub struct ArchiveView {
 
 impl ArchiveView {
     fn new(ctx: &egui::Context, listing: Listing) -> Self {
-        let mut view = Self { listing, selected: None, child: None, scroll_to: None };
+        let mut view = Self { from_card: false, listing, selected: None, child: None, scroll_to: None };
         if let Some(first) = view.step(true) {
             view.select(ctx, first);
         }
@@ -2347,9 +3043,327 @@ impl PdfLockView {
     }
 }
 
+
+// ---- folder card (macOS Quick Look style) ----
+
+pub struct FolderCardView {
+    listing: Option<FolderListing>,
+    name: String,
+    items: usize,
+    truncated: bool,
+    modified: Option<std::time::SystemTime>,
+    size: Option<(u64, bool)>,
+    size_rx: Option<Receiver<(u64, bool)>>,
+}
+
+impl FolderCardView {
+    fn new(ctx: &egui::Context, listing: FolderListing) -> Self {
+        let dir = listing.dir.clone();
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.display().to_string());
+        let modified = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+        let (tx, rx) = mpsc::channel();
+        let job_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(folder::tree_size(&dir, std::time::Duration::from_millis(2500)));
+            job_ctx.request_repaint();
+        });
+        Self {
+            items: listing.entries.len(),
+            truncated: listing.truncated,
+            listing: Some(listing),
+            name,
+            modified,
+            size: None,
+            size_rx: Some(rx),
+        }
+    }
+
+    fn modified_text(&self) -> String {
+        use chrono::{DateTime, Local};
+        let Some(t) = self.modified else { return "—".into() };
+        let dt: DateTime<Local> = t.into();
+        let today = Local::now().date_naive();
+        let day = dt.date_naive();
+        let time = dt.format("%-I:%M %p");
+        if day == today {
+            format!("Today at {time}")
+        } else if today.pred_opt() == Some(day) {
+            format!("Yesterday at {time}")
+        } else {
+            format!("{} at {time}", dt.format("%b %-d, %Y"))
+        }
+    }
+
+    /// Draws the folder icon in `rect`.
+    fn paint_folder(painter: &egui::Painter, rect: Rect, hot: bool) {
+        // The folder colour of the system: yellow on Windows, the desktop's blue elsewhere.
+        const BACK: [u8; 3] = if cfg!(windows) { [226, 160, 30] } else { [62, 140, 224] };
+        const FRONT: [u8; 3] = if cfg!(windows) { [255, 206, 74] } else { [88, 176, 250] };
+        let lift = if hot { 14 } else { 0 };
+        let tint = |c: [u8; 3]| Color32::from_rgb(c[0].saturating_add(lift), c[1].saturating_add(lift), c[2].saturating_add(lift));
+        let (w, h) = (rect.width(), rect.height());
+        let back = Rect::from_min_size(rect.min + vec2(0.0, h * 0.10), vec2(w, h * 0.80));
+        painter.rect_filled(back, 12.0, tint(BACK));
+        // The tab.
+        let tab = Rect::from_min_size(rect.min, vec2(w * 0.40, h * 0.22));
+        painter.rect_filled(tab, 9.0, tint(BACK));
+        // Paper sticking out.
+        let paper = Rect::from_min_size(rect.min + vec2(w * 0.06, h * 0.18), vec2(w * 0.88, h * 0.30));
+        painter.rect_filled(paper, 4.0, Color32::from_gray(238));
+        // The front.
+        let front = Rect::from_min_max(rect.min + vec2(0.0, h * 0.30), rect.max);
+        painter.rect_filled(front, 12.0, tint(FRONT));
+        painter.rect_stroke(front, 12.0, egui::Stroke::new(1.0, Color32::from_white_alpha(40)));
+    }
+
+    /// `Some(content)` once the folder was clicked: the browsing view.
+    fn ui(&mut self, ui: &mut egui::Ui) -> Option<Content> {
+        if let Some(rx) = &self.size_rx {
+            match rx.try_recv() {
+                Ok(v) => {
+                    self.size = Some(v);
+                    self.size_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(80)),
+                Err(mpsc::TryRecvError::Disconnected) => self.size_rx = None,
+            }
+        }
+        let area = ui.available_rect_before_wrap();
+        // No title bar on the card: drag it by its background (Esc / Space close it).
+        let background = ui.allocate_rect(area, Sense::click_and_drag());
+        if background.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let painter = ui.painter_at(area);
+        let cx = area.center().x;
+        let icon_size = (area.height() * 0.36).clamp(90.0, 190.0);
+        let icon_w = icon_size * 1.18;
+        let top = area.top() + (area.height() * 0.10).max(14.0);
+        let icon = Rect::from_min_size(pos2(cx - icon_w / 2.0, top), vec2(icon_w, icon_size));
+        let id = ui.id().with("folder_card_icon");
+        let response = ui.interact(icon.expand(8.0), id, Sense::click());
+        Self::paint_folder(&painter, icon, response.hovered());
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let response = response.on_hover_text("Open the folder view");
+
+        let mut y = icon.bottom() + 26.0;
+        let name = painter.layout(
+            self.name.clone(),
+            FontId::proportional(22.0),
+            Color32::from_gray(240),
+            (area.width() - 40.0).max(60.0),
+        );
+        let name_h = name.size().y;
+        painter.galley(pos2(cx - name.size().x / 2.0, y), name, Color32::WHITE);
+        y += name_h + 6.0;
+
+        let more = if self.truncated { "+" } else { "" };
+        let items = format!("{}{} item{}", self.items, more, if self.items == 1 { "" } else { "s" });
+        let sub = match self.size {
+            Some((bytes, complete)) => format!("{}{}, {items}", if complete { "" } else { "≥ " }, human_size(bytes)),
+            None => format!("Calculating size…, {items}"),
+        };
+        painter.text(pos2(cx, y), Align2::CENTER_TOP, sub, FontId::proportional(14.5), Color32::from_gray(160));
+        y += 40.0;
+
+        // Rule + "Last modified".
+        let (l, r) = (area.left() + 36.0, area.right() - 36.0);
+        painter.line_segment([pos2(l, y), pos2(r, y)], egui::Stroke::new(1.0, Color32::from_white_alpha(28)));
+        y += 14.0;
+        painter.text(pos2(l, y), Align2::LEFT_TOP, "Last modified", FontId::proportional(14.0), Color32::from_gray(150));
+        painter.text(pos2(r, y), Align2::RIGHT_TOP, self.modified_text(), FontId::proportional(14.0), Color32::from_gray(225));
+        y += 24.0;
+        painter.text(
+            pos2(cx, (y + 18.0).min(area.bottom() - 18.0)),
+            Align2::CENTER_TOP,
+            "Click the folder to browse it",
+            FontId::proportional(12.0),
+            Color32::from_gray(110),
+        );
+
+        if response.clicked() {
+            if let Some(listing) = self.listing.take() {
+                let mut view = FolderView::new(ui.ctx(), listing);
+                view.from_card = true;
+                return Some(Content::Folder(Box::new(view)));
+            }
+        }
+        None
+    }
+}
+
+// ---- archive card (like the folder card, with a zip icon) ----
+
+pub struct ArchiveCardView {
+    listing: Option<Listing>,
+    name: String,
+    kind_label: &'static str,
+    items: usize,
+    files: usize,
+    unpacked: u64,
+    packed: Option<u64>,
+    truncated: bool,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl ArchiveCardView {
+    fn new(listing: Listing) -> Self {
+        let path = listing.path.clone();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+        let meta = std::fs::metadata(&path).ok();
+        Self {
+            kind_label: match listing.kind {
+                archive::Kind::Zip => "ZIP archive",
+                archive::Kind::SevenZ => "7-Zip archive",
+                archive::Kind::Rar => "RAR archive",
+            },
+            items: listing.entries.len(),
+            files: listing.entries.iter().filter(|e| !e.is_dir).count(),
+            unpacked: listing.entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum(),
+            packed: meta.as_ref().map(|m| m.len()),
+            truncated: listing.truncated,
+            modified: meta.and_then(|m| m.modified().ok()),
+            listing: Some(listing),
+            name,
+        }
+    }
+
+    fn modified_text(&self) -> String {
+        use chrono::{DateTime, Local};
+        let Some(t) = self.modified else { return "—".into() };
+        let dt: DateTime<Local> = t.into();
+        let today = Local::now().date_naive();
+        let day = dt.date_naive();
+        let time = dt.format("%-I:%M %p");
+        if day == today {
+            format!("Today at {time}")
+        } else if today.pred_opt() == Some(day) {
+            format!("Yesterday at {time}")
+        } else {
+            format!("{} at {time}", dt.format("%b %-d, %Y"))
+        }
+    }
+
+    /// The zipped-folder icon in `rect`, drawn like the one in Windows: a folder with a zipper running across its
+    /// front from the left edge, a silver slider at the left end and a pull tab hanging down from it.
+    fn paint_zip(painter: &egui::Painter, rect: Rect, hot: bool) {
+        FolderCardView::paint_folder(painter, rect, hot);
+        let (w, h) = (rect.width(), rect.height());
+        let y = rect.top() + h * 0.60;
+        let tape_h = h * 0.085;
+        let left = rect.left() - w * 0.012;
+        let right = rect.right() - w * 0.012;
+        let silver = Color32::from_gray(205);
+        let dark = Color32::from_gray(92);
+        // The tape.
+        let tape = Rect::from_min_max(pos2(left, y - tape_h / 2.0), pos2(right, y + tape_h / 2.0));
+        painter.rect_filled(tape, 1.5, Color32::from_gray(150));
+        // Interlocking teeth: light and dark blocks, one row slightly above the other.
+        let tooth_w = w * 0.034;
+        let tooth_h = tape_h * 0.5;
+        let mut x = left + w * 0.17;
+        let mut up = true;
+        while x + tooth_w < right - w * 0.01 {
+            let ty = if up { y - tape_h / 2.0 } else { y };
+            painter.rect_filled(Rect::from_min_size(pos2(x, ty), vec2(tooth_w, tooth_h)), 0.5, if up { Color32::from_gray(240) } else { Color32::from_gray(120) });
+            up = !up;
+            x += tooth_w * 0.85;
+        }
+        // The right end stop.
+        painter.rect_filled(Rect::from_min_max(pos2(right - w * 0.03, y - tape_h * 0.62), pos2(right, y + tape_h * 0.62)), 1.5, silver);
+        // Slider at the left end.
+        let slider = Rect::from_center_size(pos2(left + w * 0.09, y), vec2(w * 0.17, h * 0.14));
+        painter.rect_filled(slider, 3.0, silver);
+        painter.rect_stroke(slider, 3.0, egui::Stroke::new(1.0, dark));
+        // Pull tab hanging below the slider, with a small gold rivet.
+        let pull = Rect::from_min_size(pos2(slider.center().x - w * 0.045, slider.bottom() - 1.0), vec2(w * 0.09, h * 0.17));
+        painter.rect_filled(pull, 3.0, silver);
+        painter.rect_stroke(pull, 3.0, egui::Stroke::new(1.0, dark));
+        painter.circle_filled(pull.center_bottom() - vec2(0.0, h * 0.04), w * 0.014, Color32::from_rgb(230, 170, 40));
+    }
+
+    /// `Some(content)` once the archive was clicked: the browsing view.
+    fn ui(&mut self, ui: &mut egui::Ui) -> Option<Content> {
+        let area = ui.available_rect_before_wrap();
+        // No title bar on the card: drag it by its background (Esc / Space close it).
+        let background = ui.allocate_rect(area, Sense::click_and_drag());
+        if background.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let painter = ui.painter_at(area);
+        let cx = area.center().x;
+        let icon_size = (area.height() * 0.36).clamp(90.0, 190.0);
+        let icon_w = icon_size * 1.18;
+        let top = area.top() + (area.height() * 0.10).max(14.0);
+        let icon = Rect::from_min_size(pos2(cx - icon_w / 2.0, top), vec2(icon_w, icon_size));
+        let id = ui.id().with("archive_card_icon");
+        let response = ui.interact(icon.expand(8.0), id, Sense::click());
+        Self::paint_zip(&painter, icon, response.hovered());
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let response = response.on_hover_text("Open the archive view");
+
+        let mut y = icon.bottom() + 26.0;
+        let name = painter.layout(self.name.clone(), FontId::proportional(22.0), Color32::from_gray(240), (area.width() - 40.0).max(60.0));
+        let name_h = name.size().y;
+        painter.galley(pos2(cx - name.size().x / 2.0, y), name, Color32::WHITE);
+        y += name_h + 6.0;
+
+        let more = if self.truncated { "+" } else { "" };
+        let sub = format!(
+            "{}, {}{} file{}, {} unpacked",
+            self.kind_label,
+            self.files,
+            more,
+            if self.files == 1 { "" } else { "s" },
+            human_size(self.unpacked)
+        );
+        painter.text(pos2(cx, y), Align2::CENTER_TOP, sub, FontId::proportional(14.5), Color32::from_gray(160));
+        y += 40.0;
+
+        // Rule, "Last modified" and "Compressed size".
+        let (l, r) = (area.left() + 36.0, area.right() - 36.0);
+        painter.line_segment([pos2(l, y), pos2(r, y)], egui::Stroke::new(1.0, Color32::from_white_alpha(28)));
+        y += 14.0;
+        painter.text(pos2(l, y), Align2::LEFT_TOP, "Last modified", FontId::proportional(14.0), Color32::from_gray(150));
+        painter.text(pos2(r, y), Align2::RIGHT_TOP, self.modified_text(), FontId::proportional(14.0), Color32::from_gray(225));
+        y += 24.0;
+        if let Some(packed) = self.packed {
+            painter.text(pos2(l, y), Align2::LEFT_TOP, "Compressed size", FontId::proportional(14.0), Color32::from_gray(150));
+            painter.text(pos2(r, y), Align2::RIGHT_TOP, human_size(packed), FontId::proportional(14.0), Color32::from_gray(225));
+            y += 24.0;
+        }
+        let _ = self.items;
+        painter.text(
+            pos2(cx, (y + 18.0).min(area.bottom() - 18.0)),
+            Align2::CENTER_TOP,
+            "Click the archive to browse it",
+            FontId::proportional(12.0),
+            Color32::from_gray(110),
+        );
+
+        if response.clicked() {
+            if let Some(listing) = self.listing.take() {
+                let mut view = ArchiveView::new(ui.ctx(), listing);
+                view.from_card = true;
+                return Some(Content::Archive(Box::new(view)));
+            }
+        }
+        None
+    }
+}
+
 // ---- folders ----
 
 pub struct FolderView {
+    /// Opened from the folder card: the window grows to the big browsing size.
+    from_card: bool,
     listing: FolderListing,
     selected: Option<usize>,
     child: Option<Box<Pane>>,
@@ -2367,6 +3381,7 @@ pub struct FolderView {
 impl FolderView {
     fn new(ctx: &egui::Context, listing: FolderListing) -> Self {
         let mut view = Self {
+            from_card: false,
             listing,
             selected: None,
             child: None,
@@ -2479,6 +3494,7 @@ impl FolderView {
         });
         let mut clicked: Option<usize> = None;
         let mut open: Option<usize> = None;
+        let mut open_window: Option<usize> = None;
         let mut go_up = false;
         if !typing && self.loading.is_none() {
             if down || up {
@@ -2488,6 +3504,8 @@ impl FolderView {
                 if let Some(i) = self.selected {
                     if self.listing.entries[i].is_dir {
                         open = Some(i);
+                    } else {
+                        open_window = Some(i);
                     }
                 }
             }
@@ -2566,8 +3584,12 @@ impl FolderView {
                         if response.clicked() {
                             clicked = Some(i);
                         }
-                        if response.double_clicked() && entry.is_dir {
-                            open = Some(i);
+                        if response.double_clicked() {
+                            if entry.is_dir {
+                                open = Some(i);
+                            } else {
+                                open_window = Some(i);
+                            }
                         }
                     }
                 });
@@ -2576,7 +3598,16 @@ impl FolderView {
         self.list_offset = list_state.0;
         self.list_height = list_state.1;
 
-        if go_up {
+        if let Some(i) = open_window {
+            // A file: open it in its own full window (stays open, has a taskbar button) and stop the preview
+            // here, so a video does not play twice.
+            let path = self.listing.entries[i].path.clone();
+            if crate::launcher::open(path, true, true).is_ok() {
+                self.child = None;
+                self.pending = None;
+                self.selected = Some(i);
+            }
+        } else if go_up {
             if let Some(dir) = parent {
                 self.navigate(&ctx, dir);
             }
@@ -2614,9 +3645,16 @@ pub struct GalleryView {
     current: Pane,
     /// The image being loaded after Left/Right; the old one stays on screen until it is ready.
     pending: Option<(usize, Pane)>,
+    /// The picture after this one (in the direction of travel), loaded ahead of time so Left/Right is instant.
+    /// One slot only, and only for small files, so it costs at most one extra picture of memory.
+    prefetch: Option<(usize, Pane)>,
+    forward: bool,
     pager_clicks: (bool, bool),
     size: u64,
 }
+
+/// Files above this are not loaded ahead of time.
+const PREFETCH_MAX_BYTES: u64 = 24 << 20;
 
 impl GalleryView {
     fn new(ctx: &egui::Context, first: Loaded, files: Vec<PathBuf>, index: usize) -> Self {
@@ -2626,6 +3664,8 @@ impl GalleryView {
             index,
             current: Pane::ready(Content::from_loaded(ctx, first)),
             pending: None,
+            prefetch: None,
+            forward: true,
             pager_clicks: (false, false),
             size,
         }
@@ -2640,6 +3680,13 @@ impl GalleryView {
     }
 
     fn go(&mut self, ctx: &egui::Context, target: usize) {
+        // Already loaded ahead of time: use it. Any other prefetched picture is dropped to free its memory.
+        if let Some((t, pane)) = self.prefetch.take() {
+            if t == target {
+                self.pending = Some((target, pane));
+                return;
+            }
+        }
         let path = self.files[target].clone();
         let job_ctx = ctx.clone();
         self.pending = Some((target, Pane::spawn(ctx, move || load(&path, &job_ctx))));
@@ -2668,9 +3715,27 @@ impl GalleryView {
         // Keep going from where the last key press was heading, even while an image is still loading.
         let base = self.pending.as_ref().map(|(t, _)| *t).unwrap_or(self.index);
         if !typing && (right || next_click) {
+            self.forward = true;
             self.go(&ctx, (base + 1) % n);
         } else if !typing && (left || prev_click) {
+            self.forward = false;
             self.go(&ctx, (base + n - 1) % n);
+        }
+        // Idle: load the next picture in the direction of travel in the background.
+        if self.pending.is_none() && n > 1 {
+            let want = if self.forward { (self.index + 1) % n } else { (self.index + n - 1) % n };
+            match &mut self.prefetch {
+                Some((t, pane)) if *t == want => pane.poll(&ctx),
+                _ => {
+                    self.prefetch = None;
+                    let path = self.files[want].clone();
+                    let small = std::fs::metadata(&path).map(|m| m.len() <= PREFETCH_MAX_BYTES).unwrap_or(false);
+                    if small && want != self.index {
+                        let job_ctx = ctx.clone();
+                        self.prefetch = Some((want, Pane::spawn(&ctx, move || load(&path, &job_ctx))));
+                    }
+                }
+            }
         }
         if self.pending.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(20));
@@ -2691,5 +3756,153 @@ impl GalleryView {
         if clicked_prev || clicked_next {
             ctx.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod pdf_sidebar_tests {
+    use super::*;
+
+    fn frame(ctx: &egui::Context, view: &mut PdfView, events: Vec<egui::Event>) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0))),
+            events,
+            ..Default::default()
+        };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| view.ui(ui));
+        });
+    }
+
+    #[test]
+    fn sidebar_requests_only_visible_and_jumps() {
+        let (req_tx, req_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let loaded = PdfLoaded { page_count: 500, first_aspect: 1.4, req_tx, resp_rx };
+        let mut view = PdfView::new(loaded);
+        let ctx = egui::Context::default();
+        theme::install(&ctx, true);
+        // Hidden by default: no thumbnail requests at all.
+        frame(&ctx, &mut view, vec![]);
+        assert!(!view.thumbs_open());
+        let mut asked: Vec<Vec<u32>> = Vec::new();
+        while let Ok(r) = req_rx.try_recv() {
+            if let PdfReq::Thumbs(l) = r {
+                asked.push(l);
+            }
+        }
+        assert!(asked.is_empty(), "no thumbnails requested while hidden");
+        // Open it.
+        view.toggle_thumbs();
+        frame(&ctx, &mut view, vec![]);
+        frame(&ctx, &mut view, vec![]);
+        let mut last = Vec::new();
+        while let Ok(r) = req_rx.try_recv() {
+            if let PdfReq::Thumbs(l) = r {
+                last = l;
+            }
+        }
+        println!("requested {} thumbnails of 500: {:?}", last.len(), &last[..last.len().min(12)]);
+        assert!(!last.is_empty() && last.len() < 40, "lazy: only the pages near the view");
+        // A thumbnail arrives and is stored.
+        let img = egui::ColorImage::new([10, 14], Color32::WHITE);
+        resp_tx.send(PdfMsg::Thumb(last[0], img)).unwrap();
+        frame(&ctx, &mut view, vec![]);
+        assert!(view.thumbs.contains_key(&last[0]));
+        // Jump: set as a click would.
+        view.goto_page = Some(120);
+        frame(&ctx, &mut view, vec![]);
+        frame(&ctx, &mut view, vec![]);
+        println!("current page after jump: {}", view.current);
+        assert!(view.current >= 119 && view.current <= 121);
+        // Closing frees everything.
+        view.toggle_thumbs();
+        assert!(view.thumbs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    fn kind(l: &Loaded) -> String {
+        match l {
+            Loaded::Image(i) => format!("Image {}x{}", i.size[0], i.size[1]),
+            Loaded::WithSide { inner, .. } => format!("Inspector + {}", kind(inner)),
+            Loaded::Gallery { first, .. } => format!("Gallery > {}", kind(first)),
+            Loaded::Text { .. } => "Text".into(),
+            Loaded::Db(_) => "Db".into(),
+            Loaded::Failed(e) => format!("FAILED {e}"),
+            Loaded::Unsupported(e) => format!("UNSUPPORTED {e}"),
+            _ => "other".into(),
+        }
+    }
+
+    #[test]
+    fn new_formats_are_routed() {
+        let ctx = egui::Context::default();
+        let base = Path::new("/home/claude/samples");
+        let mut bad = Vec::new();
+        for (rel, want) in [
+            ("gen/t.heic", "Image"), ("gen/t.avif", "Image"), ("gen/t.jxl", "Image"),
+            ("synth/t.cr2", "Image"), ("synth/t.cr3", "Image"), ("synth/t.nef", "Image"), ("synth/t.arw", "Image"),
+            ("synth/t.rw2", "Image"), ("synth/t.orf", "Image"), ("synth/t.dng", "Image"),
+            ("XMP.xmp", "Inspector + Text"), ("synth/p.lrtemplate", "Inspector + Text"), ("synth/c.lrcat", "Inspector + Db"),
+        ] {
+            let p = base.join(rel);
+            let got = kind(&load(&p, &ctx));
+            println!("{rel:22} -> {got}");
+            if !got.contains(want) {
+                bad.push(rel);
+            }
+        }
+        assert!(bad.is_empty(), "wrong routing: {bad:?}");
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn no_limit_mode_opens_oversize_psd() {
+        let ctx = egui::Context::default();
+        let p = Path::new("/home/claude/samples/big121mp.psd");
+        crate::settings::set_no_memory_limit(false);
+        let normal = format!("{}", match load(p, &ctx) { Loaded::Failed(e) => format!("FAILED {e}"), Loaded::Image(i) => format!("Image {}x{}", i.size[0], i.size[1]), Loaded::WithSide { inner, .. } => match *inner { Loaded::Image(i) => format!("Image {}x{}", i.size[0], i.size[1]), _ => "other".into() }, _ => "other".into() });
+        println!("limits ON : {normal}");
+        crate::settings::set_no_memory_limit(true);
+        crate::limits::set_gpu_max_side(16384);
+        let t = std::time::Instant::now();
+        let free = match load(p, &ctx) { Loaded::Failed(e) => format!("FAILED {e}"), Loaded::Image(i) => format!("Image {}x{}", i.size[0], i.size[1]), Loaded::WithSide { inner, .. } => match *inner { Loaded::Image(i) => format!("Image {}x{}", i.size[0], i.size[1]), _ => "other".into() }, _ => "other".into() };
+        println!("limits OFF: {free} in {:?}", t.elapsed());
+        crate::settings::set_no_memory_limit(false);
+        // Limits on: a reduced preview. Limits off: the picture at full size (up to the graphics card's texture limit).
+        assert_eq!(normal, "Image 3667x3667");
+        assert_eq!(free, "Image 11000x11000");
+    }
+
+    #[test]
+    fn no_limit_mode_keeps_every_pixel_of_a_huge_picture() {
+        let ctx = egui::Context::default();
+        let p = Path::new("/home/claude/samples/big6k.png");
+        if !p.exists() {
+            return;
+        }
+        crate::settings::set_no_memory_limit(false);
+        let normal = match load_image(p) { Loaded::Failed(e) => format!("FAILED {e}"), Loaded::Image(i) => format!("Image {}x{}", i.size[0], i.size[1]), _ => "other".into() };
+        println!("limits ON : {normal}");
+        crate::settings::set_no_memory_limit(true);
+        crate::limits::set_gpu_max_side(2048); // what the test's egui context accepts
+        let t = std::time::Instant::now();
+        let loaded = load_image(p);
+        let free = match &loaded { Loaded::ImageTiled { overview, full } => format!("Tiled overview {}x{} full {}x{}", overview.size[0], overview.size[1], full.size[0], full.size[1]), Loaded::Failed(e) => format!("FAILED {e}"), _ => "other".into() };
+        println!("limits OFF: {free} in {:?}", t.elapsed());
+        let content = Content::from_loaded(&ctx, loaded);
+        crate::settings::set_no_memory_limit(false);
+        crate::limits::set_gpu_max_side(8192);
+        assert!(matches!(content, Content::Image(_)));
+        assert_eq!(free, "Tiled overview 2048x1536 full 6000x4500");
     }
 }

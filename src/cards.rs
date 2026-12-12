@@ -111,10 +111,9 @@ impl AppView {
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                ui.add(
-                    egui::Label::new(RichText::new(&self.info.file_name).size(22.0).strong().color(Color32::WHITE))
-                        .truncate(),
-                )
+                let name_w = (ui.available_width() - if self.info.arch.is_some() { 60.0 } else { 0.0 }).max(40.0);
+                let name = theme::word_fit(ui, &self.info.file_name, FontId::proportional(22.0), name_w, 1);
+                ui.add(egui::Label::new(RichText::new(name).size(22.0).strong().color(Color32::WHITE)).truncate())
                 .on_hover_text(&self.info.file_name);
                 if let Some(arch) = self.info.arch {
                     egui::Frame::none()
@@ -128,6 +127,7 @@ impl AppView {
             });
             if let Some(sub) = &subtitle {
                 ui.add_space(2.0);
+                let sub = theme::word_fit(ui, sub, FontId::proportional(14.0), ui.available_width(), 1);
                 ui.add(egui::Label::new(RichText::new(sub).size(14.0).color(LABEL)).truncate());
             }
             ui.add_space(12.0);
@@ -147,7 +147,8 @@ impl AppView {
                         ui.label(theme::icon_text(glyph, 15.0).color(theme::ACCENT));
                         ui.add_space(5.0);
                     }
-                    ui.add(egui::Label::new(RichText::new(value).size(14.5).color(VALUE)).truncate())
+                    let shown = theme::word_fit(ui, value, FontId::proportional(14.5), ui.available_width(), 1);
+                    ui.add(egui::Label::new(RichText::new(shown).size(14.5).color(VALUE)).truncate())
                         .on_hover_text(value);
                 });
             }
@@ -162,6 +163,8 @@ impl AppView {
 enum Row {
     Heading(String),
     Comp(usize),
+    /// (comp, layer)
+    Layer(usize, usize),
     Footage(usize),
     Note(String),
 }
@@ -169,16 +172,41 @@ enum Row {
 pub struct AepView {
     info: AepInfo,
     rows: Vec<Row>,
+    /// Compositions whose layer list is open.
+    expanded: std::collections::HashSet<usize>,
+    thumb: Option<egui::TextureHandle>,
 }
 
 const AEP_ROW: f32 = 28.0;
 
 impl AepView {
-    pub fn new(info: AepInfo) -> Self {
+    pub fn new(ctx: &egui::Context, info: AepInfo) -> Self {
+        let thumb = info
+            .xmp
+            .as_ref()
+            .and_then(|x| x.thumbnail.as_ref())
+            .and_then(|(jpeg, _, _)| image::load_from_memory(jpeg).ok())
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                ctx.load_texture("aep-thumb", egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
+            });
+        let mut view = Self { info, rows: Vec::new(), expanded: Default::default(), thumb };
+        view.rebuild();
+        view
+    }
+
+    fn rebuild(&mut self) {
+        let info = &self.info;
         let mut rows = Vec::new();
         if !info.comps.is_empty() {
-            rows.push(Row::Heading(format!("Compositions ({})", info.comps.len())));
-            rows.extend((0..info.comps.len()).map(Row::Comp));
+            rows.push(Row::Heading(format!("Compositions ({})  ·  click one to list its layers", info.comps.len())));
+            for (i, c) in info.comps.iter().enumerate() {
+                rows.push(Row::Comp(i));
+                if self.expanded.contains(&i) {
+                    rows.extend((0..c.layers.len()).map(|l| Row::Layer(i, l)));
+                }
+            }
         }
         if !info.footage.is_empty() {
             rows.push(Row::Heading(format!("Footage ({})", info.footage_count)));
@@ -191,7 +219,7 @@ impl AepView {
         if info.truncated {
             rows.push(Row::Note("The project is very large; only the first part is listed".into()));
         }
-        Self { info, rows }
+        self.rows = rows;
     }
 
     pub fn chips(&self) -> Vec<Chip> {
@@ -200,6 +228,10 @@ impl AepView {
             chips.push(Chip { icon: icons::FILM_STRIP, text: format!("AE {}.{}", v.major, v.minor) });
         }
         chips.push(Chip { icon: icons::STACK, text: format!("{} comps", self.info.comps.len()) });
+        let missing = self.info.footage.iter().filter(|f| matches!(f.link, aep::Link::Missing)).count();
+        if missing > 0 {
+            chips.push(Chip { icon: icons::WARNING, text: format!("{missing} missing files") });
+        }
         chips
     }
 
@@ -207,7 +239,16 @@ impl AepView {
         // Header: which After Effects wrote it, and how much is inside.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            ui.label(theme::icon_text(icons::FILM_STRIP, 34.0).color(Color32::from_rgb(154, 153, 255)));
+            match &self.thumb {
+                Some(tex) => {
+                    let sz = tex.size_vec2();
+                    let scale = (64.0 / sz.y).min(110.0 / sz.x);
+                    ui.add(egui::Image::new((tex.id(), sz * scale)).rounding(4.0));
+                }
+                None => {
+                    ui.label(theme::icon_text(icons::FILM_STRIP, 34.0).color(Color32::from_rgb(154, 153, 255)));
+                }
+            }
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let title = self
@@ -235,13 +276,14 @@ impl AepView {
             ui.centered_and_justified(|ui| ui.weak("This project has no compositions or named footage"));
             return;
         }
+        let mut toggled: Option<usize> = None;
         let info = &self.info;
         let rows = &self.rows;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, AEP_ROW, rows.len(), |ui, range| {
                 for row in &rows[range] {
-                    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), AEP_ROW), Sense::hover());
+                    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), AEP_ROW), Sense::click());
                     let painter = ui.painter().with_clip_rect(rect);
                     match row {
                         Row::Heading(text) => {
@@ -258,6 +300,9 @@ impl AepView {
                         }
                         Row::Comp(i) => {
                             let c = &info.comps[*i];
+                            if response.clicked() && !c.layers.is_empty() {
+                                toggled = Some(*i);
+                            }
                             if response.hovered() {
                                 painter.rect_filled(rect, 6.0, Color32::from_white_alpha(12));
                             }
@@ -275,6 +320,7 @@ impl AepView {
                                 trim_fps(c.fps),
                                 aep::duration_text(c.duration)
                             );
+                            let detail = if c.layers.is_empty() { detail } else { format!("{} layers  ·  {detail}", c.layers.len()) };
                             let detail_galley = painter.layout_no_wrap(detail, FontId::proportional(13.0), LABEL);
                             let detail_w = detail_galley.size().x;
                             painter.galley(
@@ -295,6 +341,47 @@ impl AepView {
                                     VALUE,
                                 );
                         }
+                        Row::Layer(ci, li) => {
+                            let comp = &info.comps[*ci];
+                            let l = &comp.layers[*li];
+                            let dim = if l.visible { VALUE } else { Color32::from_gray(100) };
+                            let kind = match l.kind {
+                                aep::LayerKind::Source if l.precomp => "pre-comp",
+                                aep::LayerKind::Source => "footage",
+                                aep::LayerKind::Light => "light",
+                                aep::LayerKind::Camera => "camera",
+                                aep::LayerKind::Text => "text",
+                                aep::LayerKind::Shape => "shape",
+                                aep::LayerKind::Null => "null",
+                                aep::LayerKind::Adjustment => "adjustment",
+                            };
+                            // Right side: a bar of where the layer sits in the comp's time, then its in / out.
+                            let bar = Rect::from_min_size(pos2(rect.right() - 150.0, rect.center().y - 4.0), vec2(140.0, 8.0));
+                            painter.rect_filled(bar, 2.0, Color32::from_white_alpha(14));
+                            let mut left_edge = bar.left() - 8.0;
+                            if let (Some((a, b)), true) = (l.span, comp.duration > 0.0) {
+                                let fx = |t: f64| bar.left() + (t / comp.duration).clamp(0.0, 1.0) as f32 * bar.width();
+                                let r = Rect::from_min_max(pos2(fx(a), bar.top()), pos2(fx(b).max(fx(a) + 2.0), bar.bottom()));
+                                painter.rect_filled(r, 2.0, theme::ACCENT.gamma_multiply(if l.visible { 0.9 } else { 0.35 }));
+                                let t = format!("{}–{}", aep::duration_text(a.max(0.0)), aep::duration_text(b));
+                                let g = painter.layout_no_wrap(t, FontId::proportional(11.5), LABEL);
+                                left_edge -= g.size().x;
+                                painter.galley(pos2(left_edge, rect.center().y - g.size().y / 2.0), g, LABEL);
+                                left_edge -= 8.0;
+                            }
+                            let mut text = l.name.clone();
+                            if let Some(src) = &l.source {
+                                if *src != l.name {
+                                    text.push_str(&format!("   ({src})"));
+                                }
+                            }
+                            let text_x = rect.left() + 52.0;
+                            painter.text(pos2(rect.left() + 38.0, rect.center().y), Align2::CENTER_CENTER, if l.visible { icons::EYE } else { icons::EYE_SLASH }, FontId::new(13.0, theme::icon_family()), Color32::from_gray(120));
+                            painter
+                                .with_clip_rect(Rect::from_min_max(pos2(text_x, rect.top()), pos2(left_edge - 56.0, rect.bottom())))
+                                .text(pos2(text_x, rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(13.5), dim);
+                            painter.text(pos2(left_edge - 8.0, rect.center().y), Align2::RIGHT_CENTER, kind, FontId::proportional(11.5), LABEL);
+                        }
                         Row::Footage(i) => {
                             let f = &info.footage[*i];
                             if response.hovered() {
@@ -311,17 +398,37 @@ impl AepView {
                                 Some(file) if *file != f.name => format!("{}   ({file})", f.name),
                                 _ => f.name.clone(),
                             };
-                            painter.text(
-                                pos2(rect.left() + 32.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                text,
-                                FontId::proportional(14.5),
-                                VALUE,
-                            );
+                            let (glyph, color, status) = match &f.link {
+                                aep::Link::Found(_) => (icons::CHECK, Color32::from_rgb(110, 200, 130), "found"),
+                                aep::Link::Relinked(_) => (icons::LINK_SIMPLE, Color32::from_rgb(110, 170, 240), "found next to the project"),
+                                aep::Link::Missing => (icons::WARNING, Color32::from_rgb(240, 170, 80), "missing"),
+                                aep::Link::None => ("", LABEL, ""),
+                            };
+                            let mut right = rect.right() - 8.0;
+                            if !glyph.is_empty() {
+                                painter.text(pos2(right - 8.0, rect.center().y), Align2::CENTER_CENTER, glyph, FontId::new(15.0, theme::icon_family()), color);
+                                right -= 24.0;
+                            }
+                            painter
+                                .with_clip_rect(Rect::from_min_max(pos2(rect.left() + 32.0, rect.top()), pos2(right, rect.bottom())))
+                                .text(pos2(rect.left() + 32.0, rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(14.5), VALUE);
+                            if !status.is_empty() {
+                                let path = match &f.link {
+                                    aep::Link::Found(p) | aep::Link::Relinked(p) => p.display().to_string(),
+                                    _ => f.full.clone().unwrap_or_default(),
+                                };
+                                response.on_hover_text(format!("{status}\n{path}"));
+                            }
                         }
                     }
                 }
             });
+        if let Some(i) = toggled {
+            if !self.expanded.remove(&i) {
+                self.expanded.insert(i);
+            }
+            self.rebuild();
+        }
     }
 }
 

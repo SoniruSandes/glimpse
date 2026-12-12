@@ -10,6 +10,8 @@ use eframe::egui;
 pub enum PdfReq {
     /// "I need these pages" (the newest list wins).
     Pages(Vec<u32>),
+    /// "I need these page thumbnails" (small renders for the sidebar; the newest list wins, pages come first).
+    Thumbs(Vec<u32>),
     /// Find text (Ctrl+F). An empty query cancels. `id` tells the answers of an old search from the current one.
     Search { id: u64, query: String, case: bool },
 }
@@ -27,6 +29,8 @@ pub enum PdfMsg {
     /// Height/width ratios for pages start .. start+len.
     Sizes { start: u32, aspects: Vec<f32> },
     Page(u32, egui::ColorImage),
+    /// A small render of a page for the thumbnail sidebar.
+    Thumb(u32, egui::ColorImage),
     /// Matches of search `id`, in page order; `done` when the whole document has been searched.
     Hits { id: u64, hits: Vec<PdfHit>, done: bool },
 }
@@ -41,14 +45,19 @@ pub(crate) struct SearchJob {
     pub found: usize,
 }
 
+/// Width in pixels of a thumbnail render (shown at about 130 px; the rest is for sharp high-DPI screens).
+#[allow(dead_code)]
+pub(crate) const THUMB_WIDTH: u32 = 200;
+
 /// Stop looking after this many matches.
 #[allow(dead_code)]
 pub(crate) const MAX_PDF_HITS: usize = 5000;
 
 #[allow(dead_code)]
-pub(crate) fn apply_request(req: PdfReq, queue: &mut Vec<u32>, search: &mut Option<SearchJob>) {
+pub(crate) fn apply_request(req: PdfReq, queue: &mut Vec<u32>, thumbs: &mut Vec<u32>, search: &mut Option<SearchJob>) {
     match req {
         PdfReq::Pages(list) => *queue = list,
+        PdfReq::Thumbs(list) => *thumbs = list,
         PdfReq::Search { id, query, case } => {
             *search = if query.is_empty() { None } else { Some(SearchJob { id, query, case, next: 0, found: 0 }) };
         }

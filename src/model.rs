@@ -448,7 +448,7 @@ pub struct ModelData {
 
 pub fn load(path: &Path) -> Result<ModelData, String> {
     let meta = std::fs::metadata(fs_path(path)).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_FILE_BYTES {
+    if meta.len() > crate::limits::bytes(MAX_FILE_BYTES) {
         return Err("This model file is over 1 GB, which is too large to preview".into());
     }
     let ext = path

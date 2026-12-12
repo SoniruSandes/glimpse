@@ -22,7 +22,7 @@ use windows::{
 const RENDER_WIDTH: u32 = 1400;
 const SIZE_CHUNK: u32 = 40;
 
-use super::{apply_request, PdfError, PdfHit, PdfLoaded, PdfMsg, PdfReq, SearchJob, MAX_PDF_HITS};
+use super::{apply_request, PdfError, PdfHit, PdfLoaded, PdfMsg, PdfReq, SearchJob, MAX_PDF_HITS, THUMB_WIDTH};
 
 pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<PdfLoaded, PdfError> {
     let (req_tx, req_rx) = mpsc::channel::<PdfReq>();
@@ -49,26 +49,27 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
         let _ = init_tx.send(Ok((count, first_aspect)));
 
         let mut queue: Vec<u32> = Vec::new();
+        let mut thumbs: Vec<u32> = Vec::new();
         // Text search runs on its own thread (see below), so this worker only passes the requests on.
         let mut ignored_search: Option<SearchJob> = None;
         let mut next_size = 1u32;
-        let forward = |req: PdfReq, queue: &mut Vec<u32>, ignored: &mut Option<SearchJob>| match req {
+        let forward = |req: PdfReq, queue: &mut Vec<u32>, thumbs: &mut Vec<u32>, ignored: &mut Option<SearchJob>| match req {
             PdfReq::Search { id, query, case } => {
                 let _ = search_tx.send((id, query, case));
             }
-            other => apply_request(other, queue, ignored),
+            other => apply_request(other, queue, thumbs, ignored),
         };
         loop {
-            let idle_work = next_size < count;
+            let idle_work = next_size < count || !thumbs.is_empty();
             if queue.is_empty() && !idle_work {
                 match req_rx.recv() {
-                    Ok(req) => forward(req, &mut queue, &mut ignored_search),
+                    Ok(req) => forward(req, &mut queue, &mut thumbs, &mut ignored_search),
                     Err(_) => return,
                 }
             }
             loop {
                 match req_rx.try_recv() {
-                    Ok(req) => forward(req, &mut queue, &mut ignored_search), // newest request wins
+                    Ok(req) => forward(req, &mut queue, &mut thumbs, &mut ignored_search), // newest request wins
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return,
                 }
@@ -76,8 +77,17 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
 
             if !queue.is_empty() {
                 let page = queue.remove(0);
-                if let Ok(image) = render_page(&doc, page) {
+                if let Ok(image) = render_page(&doc, page, RENDER_WIDTH) {
                     if resp_tx.send(PdfMsg::Page(page, image)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            } else if !thumbs.is_empty() {
+                // Sidebar thumbnails: small and cheap, but pages always go first.
+                let page = thumbs.remove(0);
+                if let Ok(image) = render_page(&doc, page, THUMB_WIDTH) {
+                    if resp_tx.send(PdfMsg::Thumb(page, image)).is_err() {
                         return;
                     }
                     ctx.request_repaint();
@@ -204,10 +214,10 @@ fn page_aspect(doc: &PdfDocument, index: u32) -> Option<f32> {
     (size.Width > 0.0).then(|| size.Height / size.Width)
 }
 
-fn render_page(doc: &PdfDocument, index: u32) -> Result<egui::ColorImage, String> {
+fn render_page(doc: &PdfDocument, index: u32, width: u32) -> Result<egui::ColorImage, String> {
     let page = doc.GetPage(index).map_err(werr)?;
     let options = PdfPageRenderOptions::new().map_err(werr)?;
-    options.SetDestinationWidth(RENDER_WIDTH).map_err(werr)?;
+    options.SetDestinationWidth(width).map_err(werr)?;
     options
         .SetBackgroundColor(Color { A: 255, R: 255, G: 255, B: 255 })
         .map_err(werr)?;

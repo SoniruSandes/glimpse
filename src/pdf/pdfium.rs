@@ -10,7 +10,7 @@ use std::{
 use eframe::egui;
 use pdfium_render::prelude::*;
 
-use super::{apply_request, PdfError, PdfHit, PdfLoaded, PdfMsg, PdfReq, SearchJob, MAX_PDF_HITS};
+use super::{apply_request, PdfError, PdfHit, PdfLoaded, PdfMsg, PdfReq, SearchJob, MAX_PDF_HITS, THUMB_WIDTH};
 
 const RENDER_WIDTH: i32 = 1400;
 const SIZE_CHUNK: u32 = 40;
@@ -74,10 +74,10 @@ fn search_pages(pages: &PdfPages, job: &mut SearchJob, count: u32) -> Vec<PdfHit
     hits
 }
 
-fn render(pages: &PdfPages, index: u32) -> Result<egui::ColorImage, String> {
+fn render(pages: &PdfPages, index: u32, width: i32) -> Result<egui::ColorImage, String> {
     let page = pages.get(index as u16).map_err(|e| e.to_string())?;
     let config = PdfRenderConfig::new()
-        .set_target_width(RENDER_WIDTH)
+        .set_target_width(width)
         .set_clear_color(PdfColor::WHITE)
         .set_format(PdfBitmapFormat::BGRA);
     let bitmap = page.render_with_config(&config).map_err(|e| e.to_string())?;
@@ -123,19 +123,20 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
         let _ = init_tx.send(Ok((count, first_aspect)));
 
         let mut queue: Vec<u32> = Vec::new();
+        let mut thumbs: Vec<u32> = Vec::new();
         let mut search: Option<SearchJob> = None;
         let mut next_size = 1u32;
         loop {
-            let idle_work = next_size < count || search.is_some();
+            let idle_work = next_size < count || search.is_some() || !thumbs.is_empty();
             if queue.is_empty() && !idle_work {
                 match req_rx.recv() {
-                    Ok(req) => apply_request(req, &mut queue, &mut search),
+                    Ok(req) => apply_request(req, &mut queue, &mut thumbs, &mut search),
                     Err(_) => return,
                 }
             }
             loop {
                 match req_rx.try_recv() {
-                    Ok(req) => apply_request(req, &mut queue, &mut search), // newest request wins
+                    Ok(req) => apply_request(req, &mut queue, &mut thumbs, &mut search), // newest request wins
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return,
                 }
@@ -143,8 +144,17 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
 
             if !queue.is_empty() {
                 let page = queue.remove(0);
-                if let Ok(image) = render(&pages, page) {
+                if let Ok(image) = render(&pages, page, RENDER_WIDTH) {
                     if resp_tx.send(PdfMsg::Page(page, image)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            } else if !thumbs.is_empty() {
+                // Sidebar thumbnails: small and cheap, but pages always go first.
+                let page = thumbs.remove(0);
+                if let Ok(image) = render(&pages, page, THUMB_WIDTH as i32) {
+                    if resp_tx.send(PdfMsg::Thumb(page, image)).is_err() {
                         return;
                     }
                     ctx.request_repaint();
