@@ -1,0 +1,43 @@
+name: check-linux
+
+# A quick compile check (no linking, no packaging) on Linux. It only runs when you start it by hand:
+# GitHub → Actions → "check-linux" → Run workflow. It does not run on push, pull request or tag.
+on:
+  workflow_dispatch:
+
+# Starting it again on the same branch cancels the older, still-running check.
+concurrency:
+  group: check-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-check:
+    name: cargo check (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Development headers that the build scripts of the GUI, tray icon and D-Bus crates look for.
+      # If cargo check names a library that is missing, add its -dev package here.
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libdbus-1-dev \
+            libxdo-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: check-linux
+
+      - name: cargo check
+        run: cargo check
