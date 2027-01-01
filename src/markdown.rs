@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use eframe::egui::{self, vec2, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke};
+use eframe::egui::{self, vec2, Align2, Color32, Margin, Rect, RichText, Sense, Stroke};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::{
@@ -1178,7 +1178,7 @@ impl MarkdownView {
         ui.add_space(2.0);
 
         if self.source {
-            text_ui(ui, &self.lines, self.hl.as_deref(), &mut self.src_find);
+            text_ui(ui, &self.lines, self.hl.as_deref(), &mut self.src_find, false);
             return;
         }
 
@@ -1460,7 +1460,7 @@ fn block_ui(ui: &mut egui::Ui, block: &MdBlock, env: Env) {
         MdBlock::Table { head, rows, align } => {
             let cols = head.len().max(rows.iter().map(|r| r.len()).max().unwrap_or(0)).max(1);
             // Column widths follow the content (like a browser), squeezed to fit when the table is too wide.
-            let font = FontId::proportional(BASE * env.scale);
+            let font = crate::theme::output_font(BASE * env.scale);
             let mut widths: Vec<f32> = (0..cols)
                 .map(|c| {
                     let longest = head
@@ -1574,7 +1574,7 @@ fn marker_ui(ui: &mut egui::Ui, number: Option<u64>, task: Option<bool>, env: En
         rect.right_center() - vec2(6.0, 0.0),
         Align2::RIGHT_CENTER,
         text,
-        FontId::proportional(BASE * env.scale),
+        crate::theme::output_font(BASE * env.scale),
         env.text,
     );
 }
@@ -1616,7 +1616,7 @@ fn table_row(
                 0 => 0.0,
                 a => {
                     let text = spans_text(spans);
-                    let width = child.fonts(|f| f.layout_no_wrap(text, FontId::proportional(size), Color32::WHITE).size().x);
+                    let width = child.fonts(|f| f.layout_no_wrap(text, crate::theme::output_font(size), Color32::WHITE).size().x);
                     let free = (child.available_width() - width - 2.0).max(0.0);
                     if a == 1 { free / 2.0 } else { free }
                 }

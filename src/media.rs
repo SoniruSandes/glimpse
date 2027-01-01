@@ -18,7 +18,7 @@ use std::{
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Rect, RichText, Sense, TextureHandle};
 use libloading::Library;
 
-use crate::{icons, theme};
+use crate::{icons, spectrum, theme};
 
 pub const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "wmv", "webm", "flv", "m4v", "mpg", "mpeg", "ts", "m2ts", "3gp", "ogv",
@@ -243,14 +243,13 @@ fn render_loop(api: &'static Api, render: usize, shared: Arc<Shared>) {
 // Audio waveform: the real audio, decoded by a second (silent) libmpv instance
 // ---------------------------------------------------------------------------------------
 
-const WAVE_BUCKETS: usize = 900;
-const WAVE_RATE: u32 = 4000;
-/// Give up on files whose decoded envelope would take more than this much temp space (about 9 hours at 4 kHz).
+const WAVE_RATE: u32 = spectrum::RATE;
+/// Give up on files whose decoded envelope would take more than this much temp space (about 2 hours at 16 kHz).
 const WAVE_MAX_BYTES: u64 = 256 << 20;
 
 enum WaveState {
     Pending,
-    Ready(Vec<f32>),
+    Ready(Vec<spectrum::Frame>),
     Failed,
 }
 
@@ -267,10 +266,9 @@ impl Drop for MpvGuard {
     }
 }
 
-/// Decodes the whole file as fast as possible (mpv's `pcm` audio output is not tied to the clock) to mono 4 kHz
-/// 16-bit samples in a temp file, then reduces them to `WAVE_BUCKETS` peak values between 0 and 1.
-fn analyse_waveform(source: &str, shared: &WaveShared) -> Option<Vec<f32>> {
-    use std::io::Read;
+/// Decodes the whole file as fast as possible (mpv's `pcm` audio output is not tied to the clock) to mono 16 kHz
+/// 16-bit samples in a temp file, then turns them into the frequency bands of the music bars.
+fn analyse_waveform(source: &str, shared: &WaveShared) -> Option<Vec<spectrum::Frame>> {
     let api = api().ok()?;
     let handle = unsafe { (api.create)() };
     if handle.is_null() {
@@ -354,46 +352,9 @@ fn analyse_waveform(source: &str, shared: &WaveShared) -> Option<Vec<f32>> {
         remove();
         return None;
     }
-    let mut peaks = vec![0f32; WAVE_BUCKETS];
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::io::BufReader::with_capacity(1 << 16, std::fs::File::open(&tmp)?);
-        let mut buf = vec![0u8; 1 << 16];
-        let (mut index, mut leftover): (u64, Option<u8>) = (0, None);
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            let mut bytes: &[u8] = &buf[..n];
-            if let Some(low) = leftover.take() {
-                let sample = i16::from_le_bytes([low, bytes[0]]);
-                bytes = &bytes[1..];
-                let bucket = ((index * WAVE_BUCKETS as u64) / total) as usize;
-                let b = bucket.min(WAVE_BUCKETS - 1);
-                peaks[b] = peaks[b].max(sample.unsigned_abs() as f32 / 32768.0);
-                index += 1;
-            }
-            let mut pairs = bytes.chunks_exact(2);
-            for pair in &mut pairs {
-                let sample = i16::from_le_bytes([pair[0], pair[1]]);
-                let bucket = ((index * WAVE_BUCKETS as u64) / total) as usize;
-                let b = bucket.min(WAVE_BUCKETS - 1);
-                peaks[b] = peaks[b].max(sample.unsigned_abs() as f32 / 32768.0);
-                index += 1;
-            }
-            leftover = pairs.remainder().first().copied();
-        }
-        Ok(())
-    })();
+    let result = std::fs::File::open(&tmp).and_then(|file| spectrum::analyse(std::io::BufReader::with_capacity(1 << 16, file)));
     remove();
-    result.ok()?;
-    let max = peaks.iter().cloned().fold(0.0f32, f32::max);
-    if max > 1e-4 {
-        for p in peaks.iter_mut() {
-            *p = (*p / max).powf(0.65);
-        }
-    }
-    Some(peaks)
+    result.ok()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -458,6 +419,7 @@ pub enum WindowHint {
 
 /// The part of the seek / volume bar that has been played.
 const PLAYED: Color32 = Color32::from_rgb(124, 112, 240);
+const BARS: Color32 = Color32::from_rgb(168, 158, 255);
 
 struct PlayState {
     pos: f64,
@@ -509,8 +471,10 @@ pub struct MediaView {
     osd: Option<(String, f64)>,
     /// What mpv was asked to play (the waveform analysis opens the same source).
     source: String,
-    /// Audio only: the real waveform, computed in the background.
+    /// Audio only: the frequency analysis for the music bars, computed in the background.
     wave: Option<Arc<WaveShared>>,
+    /// The music bars as currently drawn.
+    bars: [f32; spectrum::BANDS],
     /// Video: the audio and subtitle tracks in the file (refreshed about every 1.5 s and after a change).
     audio_tracks: Vec<Track>,
     sub_tracks: Vec<Track>,
@@ -567,6 +531,7 @@ impl MediaView {
             osd: None,
             source: source.to_string(),
             wave: None,
+            bars: [0.0; spectrum::BANDS],
             audio_tracks: Vec::new(),
             sub_tracks: Vec::new(),
             tracks_at: -10.0,
@@ -1013,90 +978,38 @@ impl MediaView {
         self.wave = Some(shared);
     }
 
-    /// The real waveform of the file, the played part in colour; click or drag to seek.
-    fn waveform(&mut self, ui: &mut egui::Ui, rect: Rect, state: &PlayState) {
-        let Some(wave) = self.wave.clone() else { return };
-        let response = ui.interact(rect, ui.id().with("waveform"), Sense::click_and_drag());
-        let painter = ui.painter_at(rect);
-        let mid = rect.center().y;
-        let mut seek_to: Option<f64> = None;
-        if let Ok(guard) = wave.state.lock() {
-            match &*guard {
-                WaveState::Pending => {
-                    painter.line_segment([pos2(rect.left(), mid), pos2(rect.right(), mid)], egui::Stroke::new(2.0, Color32::from_gray(60)));
-                    painter.text(rect.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, "Analysing audio…", FontId::proportional(13.0), Color32::from_gray(130));
-                    ui.ctx().request_repaint_after(Duration::from_millis(150));
-                }
-                WaveState::Failed => {
-                    painter.line_segment([pos2(rect.left(), mid), pos2(rect.right(), mid)], egui::Stroke::new(2.0, Color32::from_gray(60)));
-                }
-                WaveState::Ready(peaks) => {
-                    let frac = if state.dur > 0.0 { (state.pos / state.dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
-                    // One solid shape: hills and valleys of the loudness, mirrored around the middle line.
-                    let n = ((rect.width() / 2.0).floor() as usize).clamp(24, 600);
-                    let raw: Vec<f32> = (0..n)
-                        .map(|i| {
-                            let from = i * peaks.len() / n;
-                            let to = (((i + 1) * peaks.len()) / n).max(from + 1).min(peaks.len());
-                            (peaks[from..to].iter().sum::<f32>() / (to - from) as f32).clamp(0.0, 1.0)
-                        })
-                        .collect();
-                    // Smooth with a small moving window so it flows instead of spiking.
-                    let smooth: Vec<f32> = (0..n)
-                        .map(|i| {
-                            let (mut sum, mut weight) = (0.0f32, 0.0f32);
-                            for d in -2i32..=2 {
-                                let j = (i as i32 + d).clamp(0, n as i32 - 1) as usize;
-                                let w = 3.0 - d.abs() as f32;
-                                sum += raw[j] * w;
-                                weight += w;
-                            }
-                            sum / weight
-                        })
-                        .collect();
-                    // Stretch so the loudest hill reaches the top and quiet parts fall into real valleys.
-                    let top_value = smooth.iter().cloned().fold(0.0f32, f32::max).max(0.05);
-                    let smooth: Vec<f32> = smooth.iter().map(|v| ((v / top_value).clamp(0.0, 1.0)).powf(1.7).max(0.04)).collect();
-                    let step = rect.width() / (n - 1) as f32;
-                    let half_max = rect.height() * 0.5;
-                    let top_line: Vec<egui::Pos2> = smooth.iter().enumerate().map(|(i, v)| pos2(rect.left() + i as f32 * step, mid - (v * half_max).max(1.0))).collect();
-                    let bottom_line: Vec<egui::Pos2> = smooth.iter().enumerate().map(|(i, v)| pos2(rect.left() + i as f32 * step, mid + (v * half_max).max(1.0))).collect();
-                    let head_x = rect.left() + frac * rect.width();
-                    for (clip, color) in [
-                        (Rect::from_min_max(rect.left_top(), pos2(head_x, rect.bottom())), PLAYED),
-                        (Rect::from_min_max(pos2(head_x, rect.top()), rect.right_bottom()), Color32::from_gray(92)),
-                    ] {
-                        let p = painter.with_clip_rect(clip.intersect(rect));
-                        let mut mesh = egui::Mesh::default();
-                        for i in 0..n {
-                            mesh.colored_vertex(top_line[i], color);
-                            mesh.colored_vertex(bottom_line[i], color);
-                        }
-                        for i in 0..n - 1 {
-                            let k = (i * 2) as u32;
-                            mesh.add_triangle(k, k + 1, k + 2);
-                            mesh.add_triangle(k + 1, k + 3, k + 2);
-                        }
-                        p.add(egui::Shape::mesh(mesh));
-                        // A thin edge line in the same colour smooths the outline.
-                        p.add(egui::Shape::line(top_line.clone(), egui::Stroke::new(1.2, color)));
-                        p.add(egui::Shape::line(bottom_line.clone(), egui::Stroke::new(1.2, color)));
-                    }
-                    let head = rect.left() + frac * rect.width();
-                    painter.line_segment([pos2(head, rect.top()), pos2(head, rect.bottom())], egui::Stroke::new(1.5, Color32::from_white_alpha(200)));
+    /// Whether the song has been analysed, so there are bars to show.
+    fn has_bars(&self) -> bool {
+        self.wave.as_ref().is_some_and(|w| w.state.lock().is_ok_and(|s| matches!(&*s, WaveState::Ready(_))))
+    }
+
+    /// The music bars: low to high frequencies, left to right, moving with what is playing now.
+    fn music_bars(&mut self, ui: &mut egui::Ui, rect: Rect, bar: f32, state: &PlayState, opacity: f32) {
+        let mut target = [0.0; spectrum::BANDS];
+        if let Some(wave) = &self.wave {
+            if let Ok(guard) = wave.state.lock() {
+                match &*guard {
+                    WaveState::Ready(frames) if !state.paused && !state.ended => target = spectrum::at(frames, state.pos),
+                    WaveState::Pending => ui.ctx().request_repaint_after(Duration::from_millis(150)),
+                    _ => {}
                 }
             }
         }
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        // Rise at once, fall a little slower.
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        for (shown, &goal) in self.bars.iter_mut().zip(&target) {
+            let speed = if goal > *shown { 35.0 } else { 14.0 };
+            *shown += (goal - *shown) * (1.0 - (-speed * dt).exp());
         }
-        if (response.clicked() || response.dragged()) && state.dur > 0.0 {
-            if let Some(p) = response.interact_pointer_pos() {
-                seek_to = Some((((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64) * state.dur);
-            }
+        if !state.paused && !state.ended || self.bars.iter().any(|&v| v > 0.005) {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
-        if let Some(t) = seek_to {
-            self.seek_abs(t);
+        let gap = (rect.width() - bar * spectrum::BANDS as f32) / (spectrum::BANDS - 1) as f32;
+        for (i, &v) in self.bars.iter().enumerate() {
+            // At rest each bar is a dot.
+            let height = bar + v * (rect.height() - bar);
+            let centre = pos2(rect.left() + bar / 2.0 + i as f32 * (bar + gap), rect.center().y);
+            ui.painter().rect_filled(Rect::from_center_size(centre, vec2(bar, height)), bar / 2.0, BARS.gamma_multiply(opacity));
         }
     }
 
@@ -1330,7 +1243,7 @@ impl MediaView {
         }
         ui.painter().rect_filled(area, 6.0, Color32::BLACK);
         if let Some(texture) = &self.texture {
-            ui.painter().image(texture.id(), area, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            theme::rounded_image(ui.painter(), texture.id(), area, area);
         }
 
         let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|p| area.contains(*p));
@@ -1372,29 +1285,36 @@ impl MediaView {
     fn mini_panel(&mut self, ui: &mut egui::Ui, area: Rect, state: &PlayState, acts: &mut Actions) {
         let ctx = ui.ctx().clone();
         let top = Rect::from_min_size(area.min, vec2(area.width(), 36.0));
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top.shrink2(vec2(10.0, 3.0))), |ui| {
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top.shrink2(vec2(14.0, 3.0))), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let width = (ui.available_width() - 2.0 * 36.0 - 4.0).max(10.0);
+                let bars = vec2(33.0, 16.0);
+                let width = (ui.available_width() - 2.0 * 32.0 - bars.x - 14.0).max(10.0);
                 let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click_and_drag());
                 ui.painter().text(
-                    rect.left_center() + vec2(2.0, 0.0),
+                    rect.left_center(),
                     Align2::LEFT_CENTER,
                     icons::MUSIC_NOTE,
                     FontId::new(16.0, theme::icon_family()),
-                    Color32::from_rgb(168, 158, 255),
+                    BARS,
                 );
                 let name = if self.name.is_empty() { self.title.as_str() } else { self.name.as_str() };
+                let shown = theme::word_fit(ui, name, FontId::proportional(13.5), width - 24.0, 1);
                 ui.painter().with_clip_rect(rect).text(
                     rect.left_center() + vec2(24.0, 0.0),
                     Align2::LEFT_CENTER,
-                    name,
+                    shown,
                     FontId::proportional(13.5),
                     Color32::from_gray(235),
                 );
                 if response.drag_started() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
+                response.on_hover_text(name);
+                ui.add_space(4.0);
+                let (bars_rect, _) = ui.allocate_exact_size(bars, Sense::hover());
+                self.music_bars(ui, bars_rect, 3.0, state, 1.0);
+                ui.add_space(6.0);
                 if theme::icon_button(ui, icons::ARROWS_OUT, "Back to the full player", false, true).clicked() {
                     self.mini = false;
                 }
@@ -1414,46 +1334,44 @@ impl MediaView {
         let tile_side = (top.height() - 36.0).clamp(80.0, 150.0);
         let tile = Rect::from_min_size(top.min + vec2(22.0, 18.0), vec2(tile_side, tile_side));
         ui.painter().rect_filled(tile, 14.0, Color32::from_rgb(46, 46, 58));
+        // The cover shows the music bars while something is playing, and the note otherwise.
+        let playing = !state.paused && !state.ended && self.has_bars();
+        let live = ui.ctx().animate_bool_with_time(ui.id().with("cover_bars"), playing, 0.25);
         ui.painter().text(
             tile.center(),
             Align2::CENTER_CENTER,
             icons::MUSIC_NOTE,
             FontId::new(tile_side * 0.46, theme::icon_family()),
-            Color32::from_rgb(168, 158, 255),
+            Color32::from_rgb(168, 158, 255).gamma_multiply(1.0 - live),
         );
+        let bar = (tile_side * 0.058).round();
+        let bars = Rect::from_center_size(tile.center(), vec2(tile_side * 0.66, tile_side * 0.46));
+        self.music_bars(ui, bars, bar, state, live);
 
         let text_rect = Rect::from_min_max(pos2(tile.right() + 22.0, tile.top()), pos2(top.right() - 22.0, tile.bottom()));
         // The title never takes more than two lines. A longer one ends after a whole word with "…" (never in the
         // middle of a word); the full name is in the tooltip. The window keeps its size.
         let full_title = if self.title.is_empty() { "Audio" } else { self.title.as_str() };
         let title = theme::word_fit(ui, full_title, FontId::proportional(21.0), text_rect.width(), 2);
+        // Title and details are centred beside the cover.
+        let title_height = ui.fonts(|f| f.layout(title.clone(), FontId::proportional(21.0), Color32::WHITE, text_rect.width()).size().y);
+        let detail_height = if self.detail.is_empty() { 0.0 } else { 22.0 };
+        let lift = ((tile.height() - title_height - detail_height) / 2.0).max(0.0);
         let title_rect = ui
-            .allocate_new_ui(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+            .allocate_new_ui(egui::UiBuilder::new().max_rect(text_rect.translate(vec2(0.0, lift))), |ui| {
                 ui.add(egui::Label::new(RichText::new(title).size(21.0).strong().color(Color32::WHITE)).wrap_mode(egui::TextWrapMode::Wrap))
                     .on_hover_text(full_title)
                     .rect
             })
             .inner;
-        let mut y = title_rect.bottom() + 4.0;
-        if !self.detail.is_empty() {
-            let r = ui.painter().text(pos2(text_rect.left(), y), Align2::LEFT_TOP, self.detail.as_str(), FontId::proportional(13.5), Color32::GRAY);
-            y = r.bottom() + 2.0;
-        }
-        let r = ui.painter().text(pos2(text_rect.left(), y), Align2::LEFT_TOP, fmt_time(state.dur), FontId::monospace(13.0), Color32::GRAY);
-        y = r.bottom() + 6.0;
-
-        // The waveform: a low band under the text, above the seek bar (at most 44 px high).
-        let wave_bottom = top.bottom() - 8.0;
-        let wave_h = (wave_bottom - y).min(44.0);
         let mut content_bottom = tile.bottom();
-        if wave_h >= 18.0 && text_rect.width() > 80.0 {
-            content_bottom = content_bottom.max(y + wave_h);
-            // Right under the text (the free room is below it), not down against the seek bar.
-            let wave_rect = Rect::from_min_max(pos2(text_rect.left(), y), pos2(text_rect.right(), y + wave_h));
-            self.waveform(ui, wave_rect, state);
+        if !self.detail.is_empty() {
+            let at = pos2(text_rect.left(), title_rect.bottom() + 4.0);
+            let r = ui.painter().text(at, Align2::LEFT_TOP, self.detail.as_str(), FontId::proportional(13.5), Color32::GRAY);
+            content_bottom = content_bottom.max(r.bottom());
         }
 
-        // The seek bar and buttons follow right under the cover and waveform (no gap), and never sink below the
+        // The seek bar and buttons follow right under the cover (no gap), and never sink below the
         // bottom of the window.
         let controls_top = (content_bottom + 6.0).min(area.max.y - controls_height);
         let controls = Rect::from_min_max(pos2(area.min.x, controls_top), pos2(area.max.x, controls_top + controls_height));
@@ -1465,10 +1383,18 @@ impl MediaView {
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(18.0, 8.0))), |ui| {
             ui.set_opacity(alpha);
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
+                let font = FontId::monospace(13.5);
+                let time_width = ui.fonts(|f| f.layout_no_wrap(fmt_time(state.dur), font.clone(), Color32::WHITE).size().x).ceil();
+                let row = vec2(ui.available_width(), 28.0);
+                let middle = egui::Layout::left_to_right(egui::Align::Center);
+                let text = |ui: &mut egui::Ui, width: f32, align: Align2, s: String, font: FontId| {
+                    let (r, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+                    ui.painter().text(align.pos_in_rect(&r), align, s, font, Color32::from_gray(230));
+                };
+                ui.allocate_ui_with_layout(row, middle, |ui| {
                     let shown = self.seek_drag.unwrap_or(state.pos);
-                    ui.label(RichText::new(fmt_time(shown)).monospace().color(Color32::from_gray(235)));
-                    let bar_width = (ui.available_width() - 66.0).max(60.0);
+                    text(ui, time_width, Align2::LEFT_CENTER, fmt_time(shown), font.clone());
+                    let bar_width = (ui.available_width() - time_width - ui.spacing().item_spacing.x).max(60.0);
                     let fraction = if state.dur > 0.0 { (shown / state.dur) as f32 } else { 0.0 };
                     let (response, new) = progress_bar(ui, bar_width, fraction);
                     if let Some(f) = new {
@@ -1487,11 +1413,13 @@ impl MediaView {
                     if response.drag_stopped() {
                         self.seek_drag = None;
                     }
-                    ui.label(RichText::new(fmt_time(state.dur)).monospace().color(Color32::from_gray(235)));
+                    text(ui, time_width, Align2::RIGHT_CENTER, fmt_time(state.dur), font.clone());
                 });
 
-                ui.horizontal(|ui| {
-                    ui.add_space(((ui.available_width() - 300.0) / 2.0).max(0.0));
+                ui.allocate_ui_with_layout(row, middle, |ui| {
+                    // play, mute, volume bar (130) and percentage (40), with the gaps between them.
+                    let group = 30.0 + 30.0 + 130.0 + 40.0 + 3.0 * ui.spacing().item_spacing.x;
+                    ui.add_space(((row.x - group) / 2.0 - ui.spacing().item_spacing.x).max(0.0));
                     let play_icon = if state.ended {
                         icons::ARROW_COUNTER_CLOCKWISE
                     } else if state.paused {
@@ -1517,7 +1445,7 @@ impl MediaView {
                         let now = ui.ctx().input(|i| i.time);
                         self.set_volume(f as f64 * 100.0, now);
                     }
-                    ui.label(RichText::new(format!("{:.0}%", state.volume)).color(Color32::from_gray(225)));
+                    text(ui, 40.0, Align2::LEFT_CENTER, format!("{:.0}%", state.volume), FontId::proportional(13.5));
                 });
             });
         });

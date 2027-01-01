@@ -126,16 +126,19 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
         let mut thumbs: Vec<u32> = Vec::new();
         let mut search: Option<SearchJob> = None;
         let mut next_size = 1u32;
+        let mut width = RENDER_WIDTH;
         loop {
             let idle_work = next_size < count || search.is_some() || !thumbs.is_empty();
             if queue.is_empty() && !idle_work {
                 match req_rx.recv() {
+                    Ok(PdfReq::Width(w)) => width = w as i32,
                     Ok(req) => apply_request(req, &mut queue, &mut thumbs, &mut search),
                     Err(_) => return,
                 }
             }
             loop {
                 match req_rx.try_recv() {
+                    Ok(PdfReq::Width(w)) => width = w as i32,
                     Ok(req) => apply_request(req, &mut queue, &mut thumbs, &mut search), // newest request wins
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return,
@@ -144,7 +147,7 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
 
             if !queue.is_empty() {
                 let page = queue.remove(0);
-                if let Ok(image) = render(&pages, page, RENDER_WIDTH) {
+                if let Ok(image) = render(&pages, page, width) {
                     if resp_tx.send(PdfMsg::Page(page, image)).is_err() {
                         return;
                     }

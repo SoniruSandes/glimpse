@@ -2599,7 +2599,7 @@ fn push(job: &mut LayoutJob, font: &FontId, text: &str, color: Color32) {
 
 /// The code as a coloured, non-wrapping text layout (Markdown code blocks). Unknown languages stay plain.
 pub fn layout(lang: &str, code: &str, size: f32, base: Color32) -> LayoutJob {
-    let font = FontId::monospace(size);
+    let font = crate::theme::output_mono(size);
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let toks = if code.len() <= 200_000 { tokens(lang, code) } else { None };
@@ -2650,7 +2650,7 @@ impl Highlighted {
 
     /// The coloured layout for line `i` (whose text is `text`).
     pub fn line_job(&self, i: usize, text: &str, size: f32, base: Color32) -> LayoutJob {
-        let font = FontId::monospace(size);
+        let font = crate::theme::output_mono(size);
         let mut job = LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
         let mut at = 0;

@@ -29,8 +29,32 @@ fn request_uncheck() {
     }
 }
 
+/// The "Hide status bar" item was clicked: applied on the tray thread (see `apply_pending`).
+static HIDE_CLICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static HIDE_ITEM: std::cell::RefCell<Option<CheckMenuItem>> = std::cell::RefCell::new(None);
+}
+
+fn request_hide_status() {
+    HIDE_CLICKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
+        let _ = PostThreadMessageW(LOOP_THREAD.load(std::sync::atomic::Ordering::Relaxed), WM_APP, WPARAM(0), LPARAM(0));
+    }
+}
+
 /// Runs on the tray thread, between messages.
 fn apply_pending() {
+    // The setting follows what the check mark now shows (F2 in a preview may have changed it since).
+    if HIDE_CLICKED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        HIDE_ITEM.with(|slot| {
+            if let Some(item) = slot.borrow().as_ref() {
+                settings::set_hide_status_bar(item.is_checked());
+            }
+        });
+    }
     if UNCHECK.swap(false, std::sync::atomic::Ordering::Relaxed) {
         NO_LIMIT_ITEM.with(|slot| {
             if let Some(item) = slot.borrow().as_ref() {
@@ -115,6 +139,7 @@ pub fn run() {
     // using it there: that crashed the app) nor from another thread. So the handler only records a request and the
     // event loop (below) applies it afterwards, on this thread.
     NO_LIMIT_ITEM.with(|slot| *slot.borrow_mut() = Some(no_memory_limit.clone()));
+    HIDE_ITEM.with(|slot| *slot.borrow_mut() = Some(hide_status.clone()));
     #[cfg(windows)]
     LOOP_THREAD.store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
     let (pin_id, hide_id, startup_id, quit_id) = (
@@ -128,7 +153,7 @@ pub fn run() {
         if event.id == quit_id {
             quit_event_loop();
         } else if event.id == hide_id {
-            settings::set_hide_status_bar(!settings::hide_status_bar());
+            request_hide_status();
         } else if event.id == direct_id {
             settings::set_direct_folder(!settings::direct_folder());
         } else if event.id == no_memory_limit_id {

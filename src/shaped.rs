@@ -186,6 +186,10 @@ fn fontdb() -> Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
+        // Ours first: they are also the first tried for a character the chosen family lacks.
+        for (_, data) in super::BUNDLED_FONTS {
+            db.load_font_data(data.to_vec());
+        }
         db.load_system_fonts();
         #[cfg(windows)]
         {
@@ -202,15 +206,57 @@ fn fontdb() -> Arc<usvg::fontdb::Database> {
     .clone()
 }
 
+/// The font that must come FIRST for this character's script. Leaving it to fallback from a Latin font loses
+/// letters in scripts that reorder vowel signs: the renderer patches the missing glyphs in one by one.
+fn script_family(c: char) -> Option<&'static str> {
+    let windows = cfg!(windows);
+    Some(match c as u32 {
+        0x0D80..=0x0DFF => "Noto Sans Sinhala",
+        0x0900..=0x097F => if windows { "Nirmala UI" } else { "Noto Sans Devanagari" },
+        0x0980..=0x09FF => if windows { "Nirmala UI" } else { "Noto Sans Bengali" },
+        0x0B80..=0x0BFF => if windows { "Nirmala UI" } else { "Noto Sans Tamil" },
+        0x0A00..=0x0D7F => if windows { "Nirmala UI" } else { "sans-serif" },
+        0x0E00..=0x0E7F => if windows { "Leelawadee UI" } else { "Noto Sans Thai" },
+        0x0600..=0x06FF | 0x0750..=0x077F => if windows { "Segoe UI" } else { "Noto Sans Arabic" },
+        0x0590..=0x05FF => if windows { "Segoe UI" } else { "Noto Sans Hebrew" },
+        _ => return None,
+    })
+}
+
+/// A word cut where the script changes, each piece with the families to draw it with.
+fn pieces(word: &str, mono: bool) -> Vec<(String, String)> {
+    let mut out: Vec<(Option<&'static str>, String)> = Vec::new();
+    for c in word.chars() {
+        // Joiners belong to whatever comes before them.
+        let script = match (c, out.last()) {
+            ('\u{200c}' | '\u{200d}', Some(last)) => last.0,
+            _ => script_family(c),
+        };
+        match out.last_mut() {
+            Some(last) if last.0 == script => last.1.push(c),
+            _ => out.push((script, c.to_string())),
+        }
+    }
+    out.into_iter()
+        .map(|(script, text)| {
+            let families = match script {
+                Some(first) => format!("{first}, {}", family(mono)),
+                None => family(mono).to_string(),
+            };
+            (families, text)
+        })
+        .collect()
+}
+
 /// A glyph missing from the first family is taken from any installed font that has it.
 #[cfg(windows)]
-const SANS: &str = "Segoe UI, Nirmala UI, Microsoft YaHei, Malgun Gothic, Leelawadee UI, Segoe UI Symbol, sans-serif";
+const SANS: &str = "IBM Plex Sans, Noto Sans Sinhala, Segoe UI, Nirmala UI, Microsoft YaHei, Malgun Gothic, Leelawadee UI, Segoe UI Symbol, sans-serif";
 #[cfg(windows)]
-const MONO: &str = "Consolas, Nirmala UI, Courier New, monospace";
+const MONO: &str = "IBM Plex Mono, Noto Sans Sinhala, Consolas, Nirmala UI, Courier New, monospace";
 #[cfg(not(windows))]
-const SANS: &str = "Noto Sans, DejaVu Sans, sans-serif";
+const SANS: &str = "IBM Plex Sans, Noto Sans Sinhala, Noto Sans, DejaVu Sans, sans-serif";
 #[cfg(not(windows))]
-const MONO: &str = "DejaVu Sans Mono, Noto Sans Mono, monospace";
+const MONO: &str = "IBM Plex Mono, Noto Sans Sinhala, DejaVu Sans Mono, Noto Sans Mono, monospace";
 
 fn family(mono: bool) -> &'static str {
     if mono {
@@ -269,18 +315,26 @@ fn word_widths(keys: &[WordKey]) -> Vec<f32> {
     keys.iter().map(|k| map.get(k).copied().unwrap_or_else(|| guess(k))).collect()
 }
 
-/// One SVG with a `<text>` per word; read back each one's width.
+/// Advance width of each piece of text, all from one SVG with a `<text>` per piece.
+///
+/// Every `<text>` holds exactly one run in one font. The renderer re-shapes the whole element once per `<tspan>` and
+/// merges the results by position, which drops letters wherever one letter is drawn with several glyphs (Sinhala and
+/// other Indic scripts), so an element is never split into spans.
 fn measure(words: &[WordKey]) -> HashMap<usize, f32> {
     let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="100000">"#);
+    let mut owner: Vec<usize> = Vec::new();
     for (i, (word, tenths, fl)) in words.iter().enumerate() {
         let size = *tenths as f32 / 10.0;
-        svg.push_str(&format!(
-            r#"<text id="w{i}" x="10" y="{y}" font-size="{size}" font-family="{fam}"{style} xml:space="preserve">{text}</text>"#,
-            y = 10.0 + size,
-            fam = family(fl & 4 != 0),
-            style = style_attrs(fl & 1 != 0, fl & 2 != 0),
-            text = escape(word),
-        ));
+        for (fam, text) in pieces(word, fl & 4 != 0) {
+            svg.push_str(&format!(
+                r#"<text id="w{n}" x="10" y="{y}" font-size="{size}" font-family="{fam}"{style} xml:space="preserve">{text}</text>"#,
+                n = owner.len(),
+                y = 10.0 + size,
+                style = style_attrs(fl & 1 != 0, fl & 2 != 0),
+                text = escape(&text),
+            ));
+            owner.push(i);
+        }
     }
     svg.push_str("</svg>");
 
@@ -288,22 +342,20 @@ fn measure(words: &[WordKey]) -> HashMap<usize, f32> {
     let mut options = usvg::Options::default();
     options.fontdb = fontdb();
     let Ok(tree) = usvg::Tree::from_str(&svg, &options) else { return out };
-    fn collect(group: &usvg::Group, words: &[WordKey], out: &mut HashMap<usize, f32>) {
+    fn collect(group: &usvg::Group, owner: &[usize], out: &mut HashMap<usize, f32>) {
         for node in group.children() {
             match node {
-                usvg::Node::Group(g) => collect(g, words, out),
+                usvg::Node::Group(g) => collect(g, owner, out),
                 usvg::Node::Text(t) => {
-                    if let Some(i) = t.id().strip_prefix('w').and_then(|n| n.parse::<usize>().ok()) {
-                        let size = words.get(i).map_or(14.0, |w| w.1 as f32 / 10.0);
-                        // Ink width plus a little for the side bearings.
-                        out.insert(i, t.bounding_box().width() + size * 0.06);
+                    if let Some(&i) = t.id().strip_prefix('w').and_then(|n| n.parse::<usize>().ok()).and_then(|n| owner.get(n)) {
+                        *out.entry(i).or_insert(0.0) += t.bounding_box().width();
                     }
                 }
                 _ => {}
             }
         }
     }
-    collect(tree.root(), words, &mut out);
+    collect(tree.root(), &owner, &mut out);
     out
 }
 
@@ -344,6 +396,25 @@ fn tokenize(runs: &[Run]) -> Vec<Tok> {
         push_word(&mut toks, index, &mut word, &mut pending);
     }
     toks
+}
+
+/// The words of a line in the order they are placed from the start edge, each with its position in that order.
+/// In a right-to-left line, a stretch of left-to-right words (English inside Arabic) keeps its own reading order.
+fn visual_order(line: &[usize], toks: &[Tok], rtl: bool) -> Vec<(usize, usize)> {
+    let mut order: Vec<usize> = line.to_vec();
+    if rtl {
+        let ltr = |i: usize| toks[i].word.chars().any(|c| c.is_alphabetic() && !is_rtl_char(c));
+        let mut a = 0;
+        while a < order.len() {
+            let mut b = a;
+            while b < order.len() && ltr(order[b]) {
+                b += 1;
+            }
+            order[a..b].reverse();
+            a = b.max(a + 1);
+        }
+    }
+    order.into_iter().enumerate().collect()
 }
 
 fn render(runs: &[Run], width: f32, ppp: f32) -> Option<(ColorImage, Vec2)> {
@@ -391,25 +462,36 @@ fn render(runs: &[Run], width: f32, ppp: f32) -> Option<(ColorImage, Vec2)> {
         let line_height = max_size * 1.5;
         if !line.is_empty() {
             let baseline = top + line_height * 0.5 + max_size * 0.32;
-            let (x, anchor) = if rtl { (width, "end") } else { (0.0, "start") };
-            body.push_str(&format!(
-                r#"<text x="{x}" y="{baseline}" text-anchor="{anchor}" font-family="{SANS}" xml:space="preserve">"#
-            ));
-            for (n, &i) in line.iter().enumerate() {
+            let gap = |n: usize, i: usize| if n > 0 && toks[i].space { runs[toks[i].run].size * 0.3 } else { 0.0 };
+            // `pen` walks from the start of the line: the left edge, or the right edge for right-to-left text.
+            let mut pen = 0.0_f32;
+            for &(n, i) in visual_order(line, &toks, rtl).iter() {
                 let (tok, r) = (&toks[i], &runs[toks[i].run]);
-                let lead = if n > 0 && tok.space { " " } else { "" };
+                pen += gap(n, i);
+                let mut x = if rtl { width - pen - widths[i] } else { pen };
+                pen += widths[i];
                 let [cr, cg, cb, ca] = r.color.to_array();
-                body.push_str(&format!(
-                    r##"<tspan font-size="{size}" fill="#{cr:02x}{cg:02x}{cb:02x}" fill-opacity="{alpha}" font-family="{fam}"{style}{strike}>{lead}{text}</tspan>"##,
-                    size = r.size,
-                    alpha = ca as f32 / 255.0,
-                    fam = family(r.mono),
-                    style = style_attrs(r.bold, r.italic),
-                    strike = if r.strike { r#" text-decoration="line-through""# } else { "" },
-                    text = escape(&tok.word),
-                ));
+                if r.strike {
+                    body.push_str(&format!(
+                        r##"<rect x="{x}" y="{y}" width="{w}" height="1" fill="#{cr:02x}{cg:02x}{cb:02x}"/>"##,
+                        y = baseline - r.size * 0.3,
+                        w = widths[i],
+                    ));
+                }
+                let parts = pieces(&tok.word, r.mono);
+                for (fam, text) in &parts {
+                    body.push_str(&format!(
+                        r##"<text x="{x}" y="{baseline}" font-size="{size}" fill="#{cr:02x}{cg:02x}{cb:02x}" fill-opacity="{alpha}" font-family="{fam}"{style} xml:space="preserve">{text}</text>"##,
+                        size = r.size,
+                        alpha = ca as f32 / 255.0,
+                        style = style_attrs(r.bold, r.italic),
+                        text = escape(text),
+                    ));
+                    if parts.len() > 1 {
+                        x += word_widths(&[(text.clone(), (r.size * 10.0).round() as u32, flags(r))])[0];
+                    }
+                }
             }
-            body.push_str("</text>");
         }
         top += line_height;
     }
@@ -429,4 +511,33 @@ fn render(runs: &[Run], width: f32, ppp: f32) -> Option<(ColorImage, Vec2)> {
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(ppp, ppp), &mut pixmap.as_mut());
     let image = ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pixmap.data());
     Some((image, vec2(width, height)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ink(text: &str) -> usize {
+        let run = Run { text: text.into(), size: 20.0, color: Color32::WHITE, bold: false, italic: false, mono: false, strike: false };
+        let (image, _) = render(&[run], 900.0, 1.0).expect("rendered");
+        image.pixels.iter().filter(|p| p.a() > 127).count()
+    }
+
+    /// Words drawn together keep all their letters (they used to lose some when a line was one element).
+    #[test]
+    fn a_line_keeps_every_letter_of_its_words() {
+        let words = ["ශ්‍රී", "ලංකාව", "සාගරයේ", "දෙක", "කෝ", "English"];
+        let apart: usize = words.iter().map(|w| ink(w)).sum();
+        let together = ink(&words.join(" "));
+        assert!(together.abs_diff(apart) * 20 < apart, "together {together}, apart {apart}");
+    }
+
+    /// A consonant with a vowel sign beside it is wider than the consonant: they must not be drawn on top of
+    /// each other.
+    #[test]
+    fn vowel_signs_take_their_own_room() {
+        let width = |w: &str| word_widths(&[(w.to_string(), 200, 0)])[0];
+        assert!(width("කා") > width("ක") * 1.3);
+        assert!(width("කෝ") > width("ක") * 1.8);
+    }
 }

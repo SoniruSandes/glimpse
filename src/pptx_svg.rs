@@ -374,6 +374,9 @@ fn fontdb() -> Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
+        for (_, data) in crate::theme::BUNDLED_FONTS {
+            db.load_font_data(data.to_vec());
+        }
         db.load_system_fonts();
         Arc::new(db)
     })

@@ -187,7 +187,7 @@ impl HtmlView {
             if let Some(web) = self.web.as_mut() {
                 web.hide();
             }
-            text_ui(ui, &self.lines, self.hl.as_deref(), &mut self.find);
+            text_ui(ui, &self.lines, self.hl.as_deref(), &mut self.find, false);
             return;
         }
 

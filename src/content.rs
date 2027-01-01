@@ -246,7 +246,7 @@ fn is_gallery_image(path: &Path) -> bool {
 }
 
 /// "img2" before "img10".
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering::{Equal, Greater, Less};
     let (a, b) = (a.to_lowercase(), b.to_lowercase());
     let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
@@ -663,6 +663,110 @@ impl Content {
         }
     }
 
+    /// What F1 lists for this file (besides the keys that work everywhere).
+    pub fn help_rows(&self) -> Vec<crate::help::Row> {
+        use crate::help::{Row, FIND};
+        const PAGES: &[Row] = &[("PgUp  PgDn", "Previous / next page"), ("Left  Right", "Previous / next page"), ("Home  End", "First / last page")];
+        let mut rows: Vec<Row> = Vec::new();
+        match self {
+            Content::Image(_) => rows.extend([
+                ("Ctrl+wheel  pinch", "Zoom"),
+                ("Alt + / -", "Zoom"),
+                ("Alt+0", "Fit to window"),
+                ("Double-click", "Actual size"),
+                ("Drag", "Move the picture"),
+            ]),
+            Content::Text { .. } => {
+                rows.extend([
+                    ("Drag", "Select text"),
+                    ("Double-click", "Select word"),
+                    ("Ctrl+click", "Select sentence"),
+                    ("Triple-click", "Select paragraph"),
+                    ("Shift+click", "Extend selection"),
+                    ("Ctrl+A", "Select all"),
+                    ("Ctrl+C", "Copy"),
+                    ("Ctrl+Shift+End", "Select to the end (Home: start)"),
+                ]);
+                rows.extend_from_slice(FIND);
+            }
+            Content::Html(_) => rows.extend_from_slice(FIND),
+            Content::Markdown(_) => {
+                rows.extend([("Ctrl+wheel  pinch", "Zoom"), ("Ctrl + / -", "Zoom"), ("Ctrl+0", "Reset zoom")]);
+                rows.extend_from_slice(FIND);
+            }
+            Content::Pdf(_) => {
+                rows.extend_from_slice(PAGES);
+                rows.extend([
+                    ("Ctrl+wheel  pinch", "Zoom"),
+                    ("Ctrl + / -", "Zoom"),
+                    ("Ctrl+0", "Fit to window"),
+                    ("T", "Page thumbnails"),
+                    ("D", "Dark / white pages"),
+                ]);
+                rows.extend_from_slice(FIND);
+            }
+            Content::Doc(_) | Content::Slides(_) => {
+                rows.extend_from_slice(PAGES);
+                rows.extend_from_slice(FIND);
+            }
+            Content::Table(_) | Content::Db(_) => rows.extend_from_slice(FIND),
+            Content::Folder(_) => rows.extend([
+                ("Up  Down", "Select"),
+                ("Enter", "Open"),
+                ("Double-click", "Open"),
+                ("Backspace", "Folder above"),
+            ]),
+            Content::Archive(_) => rows.extend([("Up  Down", "Select a file")]),
+            Content::Media(m) => {
+                rows.extend([
+                    ("Enter  K", "Play / pause"),
+                    ("Left  Right", "Back / forward 5 s"),
+                    ("+  -", "Volume"),
+                    ("M", "Mute"),
+                    ("Home", "Start again"),
+                    ("Swipe up / down", "Volume"),
+                    ("Swipe sideways", "Seek"),
+                ]);
+                if m.is_video() {
+                    rows.extend([("F11", "Full screen"), ("J", "Next subtitles"), ("A", "Next audio track")]);
+                }
+            }
+            Content::Font(_) => rows.extend([("Type in the box", "Try your own text")]),
+            Content::Side(s) => {
+                rows = s.inner().help_rows();
+                rows.push(("L", "Show / hide the side panel"));
+                if s.can_export() {
+                    rows.extend([("Ctrl+Shift+'", "Quick export as PNG"), ("Ctrl+Alt+Shift+'", "Export as...")]);
+                }
+            }
+            Content::Gallery(g) => {
+                rows.push(("Left  Right", "Previous / next picture"));
+                rows.extend(g.current.content.help_rows());
+            }
+            _ => {}
+        }
+        rows
+    }
+
+    /// 3D models have their own, fuller list (also on H). Returns `false` for everything else.
+    pub fn toggle_model_help(&mut self) -> bool {
+        match self {
+            Content::Model(m) => {
+                m.toggle_help();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Closes the 3D list if it is showing (Esc closes it before it closes the window).
+    pub fn close_model_help(&mut self) -> bool {
+        match self {
+            Content::Model(m) => m.close_help(),
+            _ => false,
+        }
+    }
+
     /// The program card and the folder card are small windows of their own: no footer.
     pub fn hides_status_bar(&self) -> bool {
         matches!(self, Content::App(_) | Content::FolderCard(_) | Content::ArchiveCard(_))
@@ -743,6 +847,16 @@ impl Content {
         match self {
             Content::Model(m) => m.footer_ui(ui),
             Content::Table(t) => t.footer_ui(ui),
+            Content::Text { .. } => {
+                let on = crate::settings::text_wrap();
+                let color = if on { Color32::WHITE } else { Color32::from_gray(215) };
+                let fill = if on { theme::ACCENT.gamma_multiply(0.38) } else { Color32::from_white_alpha(10) };
+                let button = egui::Button::new(RichText::new("Wrap text").size(12.5).color(color)).fill(fill).rounding(theme::BUTTON_RADIUS);
+                if ui.add(button).on_hover_text("Wrap long lines to the window width").clicked() {
+                    crate::settings::set_text_wrap(!on);
+                    ui.ctx().request_repaint();
+                }
+            }
             Content::Archive(a) => {
                 if let Some(pane) = a.child.as_mut() {
                     pane.content.footer_ui(ui);
@@ -915,12 +1029,26 @@ impl Content {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        if matches!(
+            self,
+            Content::Text { .. } | Content::Html(_) | Content::Markdown(_) | Content::Table(_) | Content::Db(_) | Content::Doc(_) | Content::Slides(_)
+        ) {
+            ui.scope(|ui| {
+                theme::use_output_fonts(ui);
+                self.draw(ui);
+            });
+        } else {
+            self.draw(ui);
+        }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
         match self {
             Content::Loading => {
                 ui.centered_and_justified(|ui| ui.label(RichText::new("Loading…").weak()));
             }
             Content::Image(view) => view.ui(ui),
-            Content::Text { lines, hl, find, .. } => text_ui(ui, lines, hl.as_deref(), find),
+            Content::Text { lines, hl, find, .. } => text_ui(ui, lines, hl.as_deref(), find, crate::settings::text_wrap()),
             Content::Html(html) => html.ui(ui),
             Content::Markdown(md) => md.ui(ui),
             Content::Pdf(view) => view.ui(ui),
@@ -1150,12 +1278,7 @@ impl ImageView {
 
         let image_rect = Rect::from_center_size(rect.center() + self.pan, shown);
         let painter = ui.painter().with_clip_rect(rect);
-        painter.image(
-            self.tex.id(),
-            image_rect,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        theme::rounded_image(&painter, self.tex.id(), image_rect, rect);
         self.paint_tiles(ui, &painter, rect, image_rect);
         if (self.zoom - 1.0).abs() > 0.01 {
             painter.text(
@@ -1180,6 +1303,8 @@ pub type Colors = Option<Arc<highlight::Highlighted>>;
 /// Find state of a text / code view.
 #[derive(Default)]
 pub struct TextFind {
+    /// What is selected with the mouse or Ctrl+A.
+    sel: crate::textsel::Selection,
     bar: FindBar,
     /// Every match: (line, start byte, end byte).
     hits: Vec<(usize, usize, usize)>,
@@ -1190,6 +1315,11 @@ pub struct TextFind {
     top_line: usize,
     offset: egui::Vec2,
     view: egui::Vec2,
+    /// Wrapped text only: each line's top edge (and the end of the last), for the width they were measured at.
+    wrap_tops: Vec<f32>,
+    wrap_key: (u32, u32, usize),
+    /// Whether the file has Sinhala, Tamil, Arabic... lines (looked up once).
+    complex: Option<bool>,
 }
 
 impl TextFind {
@@ -1223,12 +1353,17 @@ impl TextFind {
     }
 }
 
-pub(crate) fn text_ui(ui: &mut egui::Ui, lines: &[String], hl: Option<&highlight::Highlighted>, find: &mut TextFind) {
+use crate::textsel::DrawnLine;
+
+pub(crate) fn text_ui(ui: &mut egui::Ui, lines: &[String], hl: Option<&highlight::Highlighted>, find: &mut TextFind, wrap: bool) {
     if lines.is_empty() {
         ui.centered_and_justified(|ui| ui.weak("(empty file)"));
         return;
     }
     let ctx = ui.ctx().clone();
+    // Scripts that need shaping are drawn as pictures, which need a width to wrap at: such a file is always wrapped.
+    let complex = *find.complex.get_or_insert_with(|| lines.iter().any(|l| theme::shaped::needs_shaping(l)));
+    let wrap = wrap || complex;
 
     // Find (Ctrl+F): the box, then what it asked for.
     find.bar.ui(&ctx, ui.max_rect(), ui.id().with("text_find"));
@@ -1251,15 +1386,45 @@ pub(crate) fn text_ui(ui: &mut egui::Ui, lines: &[String], hl: Option<&highlight
     let row_height = ui.text_style_height(&TextStyle::Monospace);
     let spacing = ui.spacing().item_spacing.y;
     let size = row_height * 0.92;
-    let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
+    // A little air between the text and the window edge.
+    let mut text_rect = ui.available_rect_before_wrap();
+    text_rect.min.x += 8.0;
+    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+    let wrap_width = (ui.available_width() - 14.0).max(40.0);
+    if wrap {
+        // Measure every line once per width. Only lines that might not fit are actually laid out.
+        let key = (wrap_width.to_bits(), ui.ctx().pixels_per_point().to_bits(), lines.len());
+        if find.wrap_key != key {
+            let font = TextStyle::Monospace.resolve(ui.style());
+            let (glyph, one_row) = ui.fonts(|f| (f.glyph_width(&font, 'm'), f.row_height(&font)));
+            let mut y = 0.0;
+            find.wrap_tops.clear();
+            for line in lines {
+                find.wrap_tops.push(y);
+                let fits = line.is_ascii() && !line.contains('\t') && line.len() as f32 * glyph <= wrap_width;
+                let height = if fits {
+                    one_row
+                } else {
+                    ui.fonts(|f| f.layout(line.clone(), font.clone(), Color32::WHITE, wrap_width).size().y)
+                };
+                y += height.max(one_row) + spacing;
+            }
+            find.wrap_tops.push(y);
+            find.wrap_key = key;
+        }
+    }
+    let mut area = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() }.auto_shrink([false, false]);
     if let Some(index) = find.jump.take() {
         if let Some(&(line, start, _)) = find.hits.get(index) {
             let view = if find.view.y > 0.0 { find.view } else { vec2(400.0, 300.0) };
-            let y = (line as f32 * (row_height + spacing) - view.y / 3.0).max(0.0);
+            let top = if wrap { find.wrap_tops[line] } else { line as f32 * (row_height + spacing) };
+            let y = (top - view.y / 3.0).max(0.0);
             // Sideways only when the match is outside the visible columns.
-            let glyph = ui.fonts(|f| f.glyph_width(&FontId::monospace(size), 'm'));
+            let glyph = ui.fonts(|f| f.glyph_width(&theme::output_mono(size), 'm'));
             let column = lines[line][..start].chars().count() as f32 * glyph;
-            let x = if column < find.offset.x || column + glyph * 4.0 > find.offset.x + view.x - 24.0 {
+            let x = if wrap {
+                0.0
+            } else if column < find.offset.x || column + glyph * 4.0 > find.offset.x + view.x - 24.0 {
                 (column - view.x * 0.3).max(0.0)
             } else {
                 find.offset.x
@@ -1268,12 +1433,37 @@ pub(crate) fn text_ui(ui: &mut egui::Ui, lines: &[String], hl: Option<&highlight
         }
     }
 
+    find.sel.keys(&ctx, lines);
+    // Dragging the mouse selects text here, so it must not also drag the page.
+    area = area.drag_to_scroll(false);
+    let selection = &find.sel;
+    let mut drawn: Vec<DrawnLine> = Vec::new();
+    // Added before the lines: the pointer is read over the whole visible text, and the view follows a selection
+    // that is dragged to its edge.
+    let pointer_area = |ui: &mut egui::Ui| {
+        let view = ui.clip_rect();
+        let response = ui.interact(view, ui.id().with("text_select"), Sense::click_and_drag());
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        if selection.dragging {
+            let (pointer, dt) = ui.input(|i| (i.pointer.latest_pos(), i.stable_dt.min(0.05)));
+            if let Some(pointer) = pointer {
+                let delta = crate::textsel::autoscroll(view, pointer, dt);
+                if delta != egui::Vec2::ZERO {
+                    ui.scroll_with_delta(delta);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        response
+    };
+
     let marking = find.bar.active();
     let current = find.bar.current;
     let (hits, line_first) = (&find.hits, &find.line_first);
-    let output = area.show_rows(ui, row_height, lines.len(), |ui, range| {
+    let mut add_line = |ui: &mut egui::Ui, i: usize| {
         let base = ui.visuals().text_color();
-        for i in range {
             // Matches on this line (byte ranges) and which of them is the current one.
             let mut marks: Vec<(usize, usize)> = Vec::new();
             let mut marked_current: Option<usize> = None;
@@ -1290,30 +1480,105 @@ pub(crate) fn text_ui(ui: &mut egui::Ui, lines: &[String], hl: Option<&highlight
                     }
                 }
             }
-            let label = match (hl, marks.is_empty()) {
-                (Some(hl), _) => egui::Label::new(find::mark_job(hl.line_job(i, &lines[i], size, base), &marks, marked_current)),
-                (None, true) => egui::Label::new(RichText::new(&lines[i]).monospace()),
-                (None, false) => {
-                    let mut job = LayoutJob::single_section(
-                        lines[i].clone(),
-                        TextFormat { font_id: TextStyle::Monospace.resolve(ui.style()), color: base, ..Default::default() },
-                    );
-                    job.wrap.max_width = f32::INFINITY;
-                    egui::Label::new(find::mark_job(job, &marks, marked_current))
-                }
+            if marks.is_empty() && theme::shaped::needs_shaping(&lines[i]) {
+                let glyph = ui.fonts(|f| f.glyph_width(&theme::output_mono(size), 'm'));
+                let spaces: usize = lines[i].chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum();
+                let run = theme::shaped::Run { text: lines[i].clone(), size, color: base, bold: false, italic: false, mono: true, strike: false };
+                let rect = ui
+                    .scope(|ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        theme::shaped::paragraph(ui, &[run], spaces as f32 * glyph, None);
+                    })
+                    .response
+                    .rect;
+                let line = DrawnLine { index: i, rect, galley: None };
+                selection.paint(ui, &line, &lines[i]);
+                drawn.push(line);
+                return;
+            }
+            let mut job = match hl {
+                Some(hl) => hl.line_job(i, &lines[i], size, base),
+                None => LayoutJob::single_section(
+                    lines[i].clone(),
+                    TextFormat { font_id: TextStyle::Monospace.resolve(ui.style()), color: base, ..Default::default() },
+                ),
             };
-            ui.add(label.wrap_mode(egui::TextWrapMode::Extend));
+            if !marks.is_empty() {
+                job = find::mark_job(job, &marks, marked_current);
+            }
+            job.wrap.max_width = if wrap { ui.available_width() } else { f32::INFINITY };
+            let galley = ui.fonts(|f| f.layout_job(job));
+            let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+            let line = DrawnLine { index: i, rect, galley: Some(galley.clone()) };
+            selection.paint(ui, &line, &lines[i]);
+            ui.painter().galley(rect.min, galley, base);
+            drawn.push(line);
+    };
+    // Shaped lines only know their height once drawn: remember what differs and move the lines below.
+    let mut measured: Vec<(usize, f32)> = Vec::new();
+    let tops = &find.wrap_tops;
+    let output = if wrap {
+        area.show_viewport(ui, |ui, viewport| {
+            let response = pointer_area(ui);
+            ui.set_height(tops.last().copied().unwrap_or(0.0));
+            let origin = ui.max_rect().min;
+            let first = tops.partition_point(|&t| t <= viewport.min.y).saturating_sub(1);
+            for i in first..lines.len() {
+                if tops[i] > viewport.max.y {
+                    break;
+                }
+                let rect = Rect::from_min_size(origin + vec2(0.0, tops[i]), vec2(wrap_width, tops[i + 1] - tops[i]));
+                let drawn = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)), |ui| add_line(ui, i));
+                if complex {
+                    let change = drawn.response.rect.height() + spacing - (tops[i + 1] - tops[i]);
+                    if change.abs() > 0.5 {
+                        measured.push((i, change));
+                    }
+                }
+            }
+            response
+        })
+    } else {
+        area.show_rows(ui, row_height, lines.len(), |ui, range| {
+            let response = pointer_area(ui);
+            for i in range {
+                add_line(ui, i);
+            }
+            response
+        })
+    };
+    find.sel.pointer(&ctx, &output.inner, lines, &drawn);
+    if !measured.is_empty() {
+        let mut shift = 0.0;
+        let mut next = 0;
+        for i in 0..find.wrap_tops.len() {
+            let before = shift;
+            if next < measured.len() && measured[next].0 == i {
+                shift += measured[next].1;
+                next += 1;
+            }
+            find.wrap_tops[i] += before;
         }
-    });
+        ctx.request_repaint();
+    }
     find.offset = output.state.offset;
     find.view = output.inner_rect.size();
-    find.top_line = (find.offset.y / (row_height + spacing)).floor().max(0.0) as usize;
+    find.top_line = if wrap {
+        find.wrap_tops.partition_point(|&t| t <= find.offset.y).saturating_sub(1)
+    } else {
+        (find.offset.y / (row_height + spacing)).floor().max(0.0) as usize
+    };
 }
 
 // ---- PDF: continuous scrolling, pages rendered on demand ----
 
-const PAGE_GAP: f32 = 10.0;
+const PAGE_GAP: f32 = 6.0;
 const MAX_CACHED_PAGES: usize = 12;
+/// Zoom 1.0 is the page fitted to the window: the default, and as far out as it goes.
+const PDF_MAX_ZOOM: f32 = 5.0;
+/// Pixel width of a rendered page: the usual one, and the most when zoomed in (bounds the memory per page).
+const PDF_RENDER_WIDTH: u32 = 1400;
+const PDF_MAX_RENDER_WIDTH: u32 = 3000;
 
 /// Dark pages for PDFs (on by default): the luminance is flipped, hues are kept.
 static PDF_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1343,6 +1608,11 @@ pub struct PdfView {
     resp_rx: Receiver<PdfMsg>,
     current: u32,
     offset_y: f32,
+    offset_x: f32,
+    zoom: f32,
+    /// The page width in pixels asked of the renderer, and what each cached page was drawn at.
+    render_width: u32,
+    texture_width: HashMap<u32, u32>,
     jump_to: Option<f32>,
     pager_clicks: (bool, bool),
     /// Messages received but not yet handled (page uploads are spread over several frames).
@@ -1386,6 +1656,10 @@ impl PdfView {
             resp_rx: p.resp_rx,
             current: 0,
             offset_y: 0.0,
+            offset_x: 0.0,
+            zoom: 1.0,
+            render_width: PDF_RENDER_WIDTH,
+            texture_width: HashMap::new(),
             jump_to: None,
             pager_clicks: (false, false),
             stash: std::collections::VecDeque::new(),
@@ -1624,6 +1898,7 @@ impl PdfView {
                     }
                 }
                 PdfMsg::Page(index, mut image) => {
+                    let width = image.width() as u32;
                     if PDF_DARK.load(std::sync::atomic::Ordering::Relaxed) {
                         darken(&mut image);
                     }
@@ -1633,6 +1908,7 @@ impl PdfView {
                     }
                     let tex = ctx.load_texture(format!("pdf-page-{index}"), image, egui::TextureOptions::LINEAR);
                     self.textures.insert(index, tex);
+                    self.texture_width.insert(index, width);
                     uploaded = true;
                 }
             }
@@ -1664,15 +1940,72 @@ impl PdfView {
             }
         }
 
-        // Layout: every page's top edge in scroll-content coordinates.
-        let page_w = (ui.available_width() - 28.0).clamp(200.0, 1100.0);
-        let mut tops = Vec::with_capacity(self.aspects.len());
-        let mut y = PAGE_GAP;
-        for aspect in &self.aspects {
-            tops.push(y);
-            y += page_w * aspect + PAGE_GAP;
+        // Ctrl + wheel and touchpad pinch (both arrive as `zoom_delta`), Ctrl + "+" / "-" / "0".
+        let pointer = ctx.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(area_rect));
+        let old_zoom = self.zoom;
+        ctx.input(|i| {
+            if pointer.is_some() {
+                self.zoom *= i.zoom_delta();
+            }
+            if i.modifiers.ctrl {
+                if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                    self.zoom *= 1.25;
+                }
+                if i.key_pressed(egui::Key::Minus) {
+                    self.zoom /= 1.25;
+                }
+                if i.key_pressed(egui::Key::Num0) {
+                    self.zoom = 1.0;
+                }
+            }
+        });
+        self.zoom = self.zoom.clamp(1.0, PDF_MAX_ZOOM);
+        if self.zoom < 1.001 {
+            self.zoom = 1.0;
         }
-        let total_height = y;
+
+        // Layout: every page's top edge in scroll-content coordinates.
+        let view_w = ui.available_width();
+        let fit_w = view_w.max(200.0);
+        let page_w = fit_w * self.zoom;
+        let layout = |width: f32, aspects: &[f32]| {
+            let mut tops = Vec::with_capacity(aspects.len());
+            let mut y = 0.0;
+            for aspect in aspects {
+                tops.push(y);
+                y += width * aspect + PAGE_GAP;
+            }
+            (tops, (y - PAGE_GAP).max(0.0))
+        };
+        let (tops, total_height) = layout(page_w, &self.aspects);
+        let content_w = view_w.max(page_w);
+
+        // Zooming keeps the spot under the pointer (or the middle of the view) where it is.
+        let mut zoom_to = None;
+        if self.zoom != old_zoom {
+            let anchor = pointer.unwrap_or(area_rect.center()) - area_rect.min;
+            let old_w = fit_w * old_zoom;
+            let (old_tops, _) = layout(old_w, &self.aspects);
+            let y = self.offset_y + anchor.y;
+            let k = old_tops.iter().rposition(|&t| t <= y).unwrap_or(0);
+            let frac_y = (y - old_tops[k]) / (old_w * self.aspects[k]).max(1.0);
+            let frac_x = (self.offset_x + anchor.x - (view_w.max(old_w) - old_w) / 2.0) / old_w;
+            zoom_to = Some(vec2(
+                ((content_w - page_w) / 2.0 + frac_x * page_w - anchor.x).max(0.0),
+                (tops[k] + frac_y * page_w * self.aspects[k] - anchor.y).max(0.0),
+            ));
+        }
+
+        // Zoomed in, pages are drawn again with more pixels so the text stays sharp.
+        let tallest = self.aspects.iter().copied().fold(1.0_f32, f32::max);
+        let gpu_limit = (ctx.input(|i| i.max_texture_side) as f32 / tallest) as u32;
+        let needed = (page_w * ctx.pixels_per_point()).ceil() as u32;
+        let render_width = (needed.div_ceil(400) * 400).clamp(PDF_RENDER_WIDTH, PDF_MAX_RENDER_WIDTH.min(gpu_limit).max(PDF_RENDER_WIDTH));
+        if render_width != self.render_width {
+            self.render_width = render_width;
+            let _ = self.req_tx.send(PdfReq::Width(render_width));
+            self.last_requested.clear();
+        }
 
         // Keys and last frame's clicks on the page pill (drawn over the pages below).
         let (prev, next) = std::mem::take(&mut self.pager_clicks);
@@ -1692,7 +2025,7 @@ impl PdfView {
             None
         };
         if let Some(page) = goto {
-            self.jump_to = Some((tops[page as usize] - PAGE_GAP).max(0.0));
+            self.jump_to = Some(tops[page as usize]);
         }
 
         if let Some(k) = self.scroll_hit.take() {
@@ -1700,13 +2033,16 @@ impl PdfView {
                 if let Some(&top) = tops.get(hit.page as usize) {
                     // A match with a position goes about a third of the way down the view; otherwise the page top.
                     let inside = hit.rects.first().map_or(0.0, |r| r[1] * page_w * self.aspects[hit.page as usize]);
-                    let y = if hit.rects.is_empty() { top - PAGE_GAP } else { top + inside - self.view_h / 3.0 };
+                    let y = if hit.rects.is_empty() { top } else { top + inside - self.view_h / 3.0 };
                     self.jump_to = Some(y.max(0.0));
                 }
             }
         }
 
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        let mut area = egui::ScrollArea::both().id_salt("pdf_pages").auto_shrink([false, false]);
+        if let Some(offset) = zoom_to {
+            area = area.scroll_offset(offset);
+        }
         if let Some(offset) = self.jump_to.take() {
             area = area.vertical_scroll_offset(offset);
         }
@@ -1717,8 +2053,9 @@ impl PdfView {
         let current_hit = self.find.current;
         let output = area.show_viewport(ui, |ui, viewport| {
             ui.set_height(total_height);
+            ui.set_width(content_w);
             let origin = ui.min_rect().min;
-            let x0 = origin.x + ((ui.available_width() - page_w) / 2.0).max(0.0);
+            let x0 = origin.x + (content_w - page_w) / 2.0;
             let mut wanted: Vec<u32> = Vec::new();
             for (i, &top) in tops.iter().enumerate() {
                 let height = page_w * aspects[i];
@@ -1730,15 +2067,10 @@ impl PdfView {
                 let rect = Rect::from_min_size(pos2(x0, origin.y + top), vec2(page_w, height));
                 match textures.get(&(i as u32)) {
                     Some(tex) => {
-                        ui.painter().image(
-                            tex.id(),
-                            rect,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+                        theme::rounded_image(ui.painter(), tex.id(), rect, rect);
                     }
                     None => {
-                        ui.painter().rect_filled(rect, 2.0, Color32::from_gray(245));
+                        ui.painter().rect_filled(rect, theme::MEDIA_RADIUS, Color32::from_gray(245));
                         ui.painter().text(
                             rect.center(),
                             Align2::CENTER_CENTER,
@@ -1760,7 +2092,7 @@ impl PdfView {
                                 } else {
                                     (3.0, Color32::from_rgba_unmultiplied(255, 210, 0, 150))
                                 };
-                                let bar = Rect::from_min_size(pos2(rect.left() - width - 3.0, rect.top()), vec2(width, height));
+                                let bar = Rect::from_min_size(pos2(rect.left() + 2.0, rect.top()), vec2(width, height));
                                 ui.painter().rect_filled(bar, 2.0, color);
                                 continue;
                             }
@@ -1785,15 +2117,20 @@ impl PdfView {
         });
 
         self.offset_y = output.state.offset.y;
+        self.offset_x = output.state.offset.x;
         let view_h = output.inner_rect.height();
         self.view_h = view_h;
         let probe = self.offset_y + view_h * 0.35;
-        self.current = tops.iter().rposition(|&t| t - PAGE_GAP / 2.0 <= probe).unwrap_or(0) as u32;
+        self.current = tops.iter().rposition(|&t| t - PAGE_GAP <= probe).unwrap_or(0) as u32;
 
         // Ask the worker for pages we can see but don't have, nearest first.
         let wanted = output.inner;
         let centre = self.offset_y + view_h / 2.0;
-        let mut missing: Vec<u32> = wanted.iter().copied().filter(|i| !self.textures.contains_key(i)).collect();
+        let mut missing: Vec<u32> = wanted
+            .iter()
+            .copied()
+            .filter(|i| !self.textures.contains_key(i) || self.texture_width.get(i).map_or(true, |w| w.abs_diff(self.render_width) > 8))
+            .collect();
         missing.sort_by(|a, b| {
             let dist = |i: &u32| (tops[*i as usize] + page_w * self.aspects[*i as usize] / 2.0 - centre).abs();
             dist(a).total_cmp(&dist(b))
@@ -1817,10 +2154,13 @@ impl PdfView {
         }
 
         // Keep memory bounded: drop far-away pages.
-        if self.textures.len() > MAX_CACHED_PAGES {
+        // Big (zoomed) pages are kept only while they are near the view.
+        let big = self.render_width > 2000;
+        if big || self.textures.len() > MAX_CACHED_PAGES {
             let keep: HashSet<u32> = wanted.into_iter().collect();
             let current = self.current;
-            self.textures.retain(|k, _| keep.contains(k) || k.abs_diff(current) <= 4);
+            let reach = if big { 0 } else { 4 };
+            self.textures.retain(|k, _| keep.contains(k) || k.abs_diff(current) <= reach);
         }
     }
 }
@@ -2344,7 +2684,7 @@ impl DocView {
                                     }
                                 } else {
                                     let color = ui.visuals().strong_text_color();
-                                    find::label(ui, text, FontId::proportional(size), color, &ranges, cur);
+                                    find::label(ui, text, theme::output_font(size), color, &ranges, cur);
                                 }
                             }
                             Block::Para(text) => {
@@ -2616,7 +2956,7 @@ impl SlidesView {
                         }
                     } else {
                         let color = if j == 0 { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
-                        find::label(ui, para, FontId::proportional(size), color, &ranges, cur);
+                        find::label(ui, para, theme::output_font(size), color, &ranges, cur);
                     }
                     if j == 0 {
                         ui.add_space(10.0);
@@ -3249,42 +3589,31 @@ impl ArchiveCardView {
         }
     }
 
-    /// The zipped-folder icon in `rect`, drawn like the one in Windows: a folder with a zipper running across its
-    /// front from the left edge, a silver slider at the left end and a pull tab hanging down from it.
+    /// The zipped-folder icon in `rect`, from assets/zip-folder.svg (drawn once per size, at screen resolution).
     fn paint_zip(painter: &egui::Painter, rect: Rect, hot: bool) {
-        FolderCardView::paint_folder(painter, rect, hot);
-        let (w, h) = (rect.width(), rect.height());
-        let y = rect.top() + h * 0.60;
-        let tape_h = h * 0.085;
-        let left = rect.left() - w * 0.012;
-        let right = rect.right() - w * 0.012;
-        let silver = Color32::from_gray(205);
-        let dark = Color32::from_gray(92);
-        // The tape.
-        let tape = Rect::from_min_max(pos2(left, y - tape_h / 2.0), pos2(right, y + tape_h / 2.0));
-        painter.rect_filled(tape, 1.5, Color32::from_gray(150));
-        // Interlocking teeth: light and dark blocks, one row slightly above the other.
-        let tooth_w = w * 0.034;
-        let tooth_h = tape_h * 0.5;
-        let mut x = left + w * 0.17;
-        let mut up = true;
-        while x + tooth_w < right - w * 0.01 {
-            let ty = if up { y - tape_h / 2.0 } else { y };
-            painter.rect_filled(Rect::from_min_size(pos2(x, ty), vec2(tooth_w, tooth_h)), 0.5, if up { Color32::from_gray(240) } else { Color32::from_gray(120) });
-            up = !up;
-            x += tooth_w * 0.85;
+        // The part of the 256 x 256 drawing that is used: the folder and its soft shadow.
+        const ART: (f32, f32, f32, f32) = (20.0, 24.0, 216.0, 200.0);
+        let rect = if hot { rect.expand(3.0) } else { rect };
+        let ctx = painter.ctx();
+        let scale = (rect.width() / ART.2).min(rect.height() / ART.3);
+        let shown = Rect::from_center_size(rect.center(), vec2(ART.2, ART.3) * scale);
+        let pixel_scale = scale * ctx.pixels_per_point();
+        let size = [(ART.2 * pixel_scale).round().max(1.0) as u32, (ART.3 * pixel_scale).round().max(1.0) as u32];
+        let id = egui::Id::new(("zip_icon", size));
+        let cached: Option<egui::TextureHandle> = ctx.data(|d| d.get_temp(id));
+        let texture = cached.or_else(|| {
+            let tree = resvg::usvg::Tree::from_data(include_bytes!("../assets/zip-folder.svg"), &Default::default()).ok()?;
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(size[0], size[1])?;
+            let transform = resvg::tiny_skia::Transform::from_row(pixel_scale, 0.0, 0.0, pixel_scale, -ART.0 * pixel_scale, -ART.1 * pixel_scale);
+            resvg::render(&tree, transform, &mut pixmap.as_mut());
+            let image = egui::ColorImage::from_rgba_premultiplied([size[0] as usize, size[1] as usize], pixmap.data());
+            let texture = ctx.load_texture("zip-icon", image, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+            Some(texture)
+        });
+        if let Some(texture) = texture {
+            painter.image(texture.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
-        // The right end stop.
-        painter.rect_filled(Rect::from_min_max(pos2(right - w * 0.03, y - tape_h * 0.62), pos2(right, y + tape_h * 0.62)), 1.5, silver);
-        // Slider at the left end.
-        let slider = Rect::from_center_size(pos2(left + w * 0.09, y), vec2(w * 0.17, h * 0.14));
-        painter.rect_filled(slider, 3.0, silver);
-        painter.rect_stroke(slider, 3.0, egui::Stroke::new(1.0, dark));
-        // Pull tab hanging below the slider, with a small gold rivet.
-        let pull = Rect::from_min_size(pos2(slider.center().x - w * 0.045, slider.bottom() - 1.0), vec2(w * 0.09, h * 0.17));
-        painter.rect_filled(pull, 3.0, silver);
-        painter.rect_stroke(pull, 3.0, egui::Stroke::new(1.0, dark));
-        painter.circle_filled(pull.center_bottom() - vec2(0.0, h * 0.04), w * 0.014, Color32::from_rgb(230, 170, 40));
     }
 
     /// `Some(content)` once the archive was clicked: the browsing view.
@@ -3649,6 +3978,8 @@ pub struct GalleryView {
     /// One slot only, and only for small files, so it costs at most one extra picture of memory.
     prefetch: Option<(usize, Pane)>,
     forward: bool,
+    /// The file manager's order, on its way: asking for it must not delay the first picture.
+    order: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
     pager_clicks: (bool, bool),
     size: u64,
 }
@@ -3659,7 +3990,17 @@ const PREFETCH_MAX_BYTES: u64 = 24 << 20;
 impl GalleryView {
     fn new(ctx: &egui::Context, first: Loaded, files: Vec<PathBuf>, index: usize) -> Self {
         let size = files.get(index).and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+        let order = files.get(index).map(|current| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (all, current, ctx) = (files.clone(), current.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::folder_order::arrange(all, &current));
+                ctx.request_repaint();
+            });
+            rx
+        });
         Self {
+            order,
             files,
             index,
             current: Pane::ready(Content::from_loaded(ctx, first)),
@@ -3679,6 +4020,25 @@ impl GalleryView {
             .unwrap_or_default()
     }
 
+    /// Takes over the file manager's order once it is known, staying on the picture that is showing (or on the
+    /// one being loaded).
+    fn take_order(&mut self) {
+        let Some(rx) = &self.order else { return };
+        let files = match rx.try_recv() {
+            Ok(files) => files,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => return self.order = None,
+        };
+        self.order = None;
+        let find = |i: usize| self.files.get(i).and_then(|p| files.iter().position(|f| f == p));
+        let Some(index) = find(self.index) else { return };
+        let pending = self.pending.take().and_then(|(t, pane)| Some((find(t)?, pane)));
+        self.index = index;
+        self.pending = pending;
+        self.prefetch = None;
+        self.files = files;
+    }
+
     fn go(&mut self, ctx: &egui::Context, target: usize) {
         // Already loaded ahead of time: use it. Any other prefetched picture is dropped to free its memory.
         if let Some((t, pane)) = self.prefetch.take() {
@@ -3696,6 +4056,7 @@ impl GalleryView {
         let ctx = ui.ctx().clone();
         let area_rect = ui.max_rect();
 
+        self.take_order();
         if let Some((target, mut pane)) = self.pending.take() {
             pane.poll(&ctx);
             if pane.is_loading() {

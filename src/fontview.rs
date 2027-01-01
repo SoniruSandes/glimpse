@@ -192,7 +192,40 @@ impl FontView {
         egui::ScrollArea::vertical().id_salt("font_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             let title = if self.info.full_name.is_empty() { &self.info.family } else { &self.info.full_name };
-            ui.label(RichText::new(title).size(20.0).strong().color(Color32::WHITE));
+            let title = RichText::new(title).size(20.0).strong().color(Color32::WHITE);
+            // Size and reset sit at the right end of the title's line; under it when the pane is narrow.
+            let mut reset = false;
+            let size = &mut self.size;
+            // Laid out from the right: reset, the number, the slider, its name.
+            let mut controls = |ui: &mut egui::Ui| {
+                ui.set_height(28.0); // so the first button is centred like the rest
+                let icon = egui::Button::new(theme::icon_text(icons::ARROW_COUNTER_CLOCKWISE, 16.0)).min_size(egui::vec2(28.0, 22.0));
+                reset = ui.add_sized([28.0, 22.0], icon).on_hover_text("Reset the text and size").clicked();
+                // A fixed width, so the slider doesn't move while it is dragged.
+                ui.add_sized([60.0, 22.0], egui::DragValue::new(size).range(12.0..=200.0).fixed_decimals(0).suffix(" px"));
+                ui.add(egui::Slider::new(size, 12.0..=200.0).integer().show_value(false));
+                ui.label(RichText::new("Size").size(12.5).color(LABEL));
+            };
+            let right = egui::Layout::right_to_left(egui::Align::Center);
+            let width = ui.available_width() - 8.0; // clear of the scroll bar
+            if width >= 440.0 {
+                ui.allocate_ui_with_layout(egui::vec2(width, 28.0), right, |ui| {
+                    controls(ui);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(title).truncate());
+                    });
+                });
+            } else {
+                ui.label(title);
+                ui.allocate_ui_with_layout(egui::vec2(width, 28.0), right.with_main_align(egui::Align::Min), |ui| {
+                    ui.with_layout(right, |ui| controls(ui));
+                });
+            }
+            if reset {
+                self.text = DEFAULT_TEXT.to_string();
+                self.size = 48.0;
+                self.missing = 0;
+            }
             let sub = [self.info.style.as_str(), self.info.format].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ");
             ui.label(RichText::new(sub).size(12.5).color(LABEL));
             ui.add_space(6.0);
@@ -211,15 +244,6 @@ impl FontView {
                     theme::ensure_heavy_fonts(); // so the box you type in can show these characters too
                 }
             }
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Size").size(12.5).color(LABEL));
-                ui.add(egui::Slider::new(&mut self.size, 12.0..=200.0).suffix(" px").integer());
-                if ui.button("Reset").clicked() {
-                    self.text = DEFAULT_TEXT.to_string();
-                    self.size = 48.0;
-                    self.missing = 0;
-                }
-            });
             if self.missing > 0 {
                 ui.label(
                     RichText::new(format!(

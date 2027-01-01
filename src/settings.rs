@@ -10,10 +10,9 @@ static ALWAYS_PIN: AtomicBool = AtomicBool::new(false);
 /// Windows: Space on the desktop icons / Space in a File Explorer window, switched separately (both on by default).
 static DESKTOP: AtomicBool = AtomicBool::new(true);
 static EXPLORER: AtomicBool = AtomicBool::new(true);
-/// Preview windows without the status bar under the content.
-static HIDE_STATUS_BAR: AtomicBool = AtomicBool::new(false);
 /// Folders open straight in the folder view (skipping the macOS-style folder card).
 static DIRECT_FOLDER: AtomicBool = AtomicBool::new(false);
+static TEXT_WRAP: AtomicBool = AtomicBool::new(false);
 /// Bypass app-defined file, decode, and preview memory limits.
 static NO_MEMORY_LIMIT: AtomicBool = AtomicBool::new(false);
 /// The folder that was put on the PATH last time (so a moved portable folder replaces the old entry).
@@ -53,6 +52,7 @@ pub fn load() {
     let Some(path) = file() else { return };
     let Ok(text) = std::fs::read_to_string(path) else { return };
     let mut have_split_keys = false;
+    let mut old_hide_status = false;
     for line in text.lines() {
         if let Some((key, value)) = line.split_once('=') {
             let on = value.trim() == "true";
@@ -67,7 +67,8 @@ pub fn load() {
                     EXPLORER.store(on, Ordering::Relaxed);
                     have_split_keys = true;
                 }
-                "hide_status_bar" => HIDE_STATUS_BAR.store(on, Ordering::Relaxed),
+                // Older versions kept this here; it is a file of its own now (see `hide_status_bar`).
+                "hide_status_bar" => old_hide_status = on,
                 "direct_folder" => DIRECT_FOLDER.store(on, Ordering::Relaxed),
                 "no_memory_limit" => NO_MEMORY_LIMIT.store(on, Ordering::Relaxed),
                 "path_entry" => {
@@ -85,17 +86,20 @@ pub fn load() {
         EXPLORER.store(false, Ordering::Relaxed);
         ENABLED.store(true, Ordering::Relaxed);
     }
+    if old_hide_status {
+        set_hide_status_bar(true);
+        save(); // drops the old line, so it can't switch the bar off again later
+    }
 }
 
 fn save() {
     if let Some(path) = file() {
         let text = format!(
-            "always_pin={}\nenabled={}\nenable_desktop={}\nenable_explorer={}\nhide_status_bar={}\ndirect_folder={}\nno_memory_limit={}\npath_entry={}\n",
+            "always_pin={}\nenabled={}\nenable_desktop={}\nenable_explorer={}\ndirect_folder={}\nno_memory_limit={}\npath_entry={}\n",
             always_pin(),
             enabled(),
             desktop_enabled(),
             explorer_enabled(),
-            hide_status_bar(),
             direct_folder(),
             no_memory_limit(),
             path_entry()
@@ -142,13 +146,16 @@ pub fn set_explorer_enabled(on: bool) {
     save();
 }
 
+/// Kept in a file of its own (present = hidden) and read each time: F2 changes it from a preview window, while the
+/// tray process rewrites settings.ini from its own copy.
 pub fn hide_status_bar() -> bool {
-    HIDE_STATUS_BAR.load(Ordering::Relaxed)
+    config_dir().map_or(false, |d| d.join("hide_status_bar").exists())
 }
 
 pub fn set_hide_status_bar(on: bool) {
-    HIDE_STATUS_BAR.store(on, Ordering::Relaxed);
-    save();
+    if let Some(marker) = config_dir().map(|d| d.join("hide_status_bar")) {
+        let _ = if on { std::fs::write(marker, b"on") } else { std::fs::remove_file(marker) };
+    }
 }
 
 pub fn path_entry() -> String {
@@ -169,6 +176,25 @@ pub fn direct_folder() -> bool {
 pub fn set_direct_folder(on: bool) {
     DIRECT_FOLDER.store(on, Ordering::Relaxed);
     save();
+}
+
+/// "Wrap text" in text previews, remembered between windows. Kept in a file of its own (present = on): the tray
+/// process rewrites settings.ini from its own copy, which would undo a change made in a preview window.
+pub fn text_wrap() -> bool {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        let on = config_dir().map_or(false, |d| d.join("text_wrap").exists());
+        TEXT_WRAP.store(on, Ordering::Relaxed);
+    });
+    TEXT_WRAP.load(Ordering::Relaxed)
+}
+
+pub fn set_text_wrap(on: bool) {
+    text_wrap(); // so a later first read can't undo this
+    TEXT_WRAP.store(on, Ordering::Relaxed);
+    if let Some(marker) = config_dir().map(|d| d.join("text_wrap")) {
+        let _ = if on { std::fs::write(marker, b"on") } else { std::fs::remove_file(marker) };
+    }
 }
 
 pub fn no_memory_limit() -> bool {

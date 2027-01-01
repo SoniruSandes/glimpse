@@ -1,6 +1,6 @@
 [package]
 name = "Glimpse"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Quick File previewer (Peek-View) for Windows and Linux"
 
@@ -104,3 +104,7 @@ lto = true
 codegen-units = 1
 strip = true
 # panic stays "unwind": a decoder crash on one bad file is caught instead of killing the window.
+
+# usvg 0.45.1 with two fixes for Sinhala and other Indic text (search vendor/usvg for "Glimpse fix").
+[patch.crates-io]
+usvg = { path = "vendor/usvg" }

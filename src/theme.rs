@@ -13,9 +13,39 @@ pub mod fallback_fonts;
 pub mod shaped;
 
 pub const ACCENT: Color32 = Color32::from_rgb(86, 140, 255);
-pub const PANEL_FILL: Color32 = Color32::from_rgb(24, 24, 28);
-pub const BAR_FILL: Color32 = Color32::from_rgb(30, 30, 35);
+/// The window has one solid surface: the bars and the frame around the content share a colour, with no divider lines.
+pub const PANEL_FILL: Color32 = Color32::from_rgb(30, 30, 34);
+pub const BAR_FILL: Color32 = PANEL_FILL;
 pub const CARD_FILL: Color32 = Color32::from_rgb(35, 35, 41);
+
+/// Height of the title bar and of the status bar.
+pub const TITLE_HEIGHT: f32 = 36.0;
+pub const STATUS_HEIGHT: f32 = 30.0;
+/// The frame around the content.
+pub const FRAME: f32 = 4.0;
+/// Corner radius of the window. Windows 11 rounds the window itself at 8; on Linux we paint the corners.
+pub const WINDOW_RADIUS: f32 = if cfg!(windows) { 8.0 } else { 12.0 };
+/// Corner radius of pictures and video inside the frame.
+pub const MEDIA_RADIUS: f32 = 6.0;
+/// Corner radius of buttons.
+pub const BUTTON_RADIUS: f32 = 7.0;
+
+/// A picture with rounded corners. Only the part inside `clip` is drawn, so the corners stay round when zoomed in.
+pub fn rounded_image(painter: &egui::Painter, texture: egui::TextureId, image: Rect, clip: Rect) {
+    let visible = image.intersect(clip);
+    if !visible.is_positive() {
+        return;
+    }
+    let uv = Rect::from_min_max(
+        ((visible.min - image.min) / image.size()).to_pos2(),
+        ((visible.max - image.min) / image.size()).to_pos2(),
+    );
+    painter.add(egui::epaint::RectShape {
+        fill_texture_id: texture,
+        uv,
+        ..egui::epaint::RectShape::filled(visible, Rounding::same(MEDIA_RADIUS), Color32::WHITE)
+    });
+}
 
 pub fn icon_family() -> FontFamily {
     FontFamily::Name("icons".into())
@@ -23,6 +53,36 @@ pub fn icon_family() -> FontFamily {
 
 pub fn icon_text(glyph: &str, size: f32) -> RichText {
     RichText::new(glyph).family(icon_family()).size(size)
+}
+
+/// Fonts that ship inside the program, for the text of the file being shown (all SIL Open Font License, see
+/// assets/fonts). IBM Plex has no Sinhala, so Noto Sans Sinhala stands beside it.
+pub const BUNDLED_FONTS: [(&str, &[u8]); 5] = [
+    ("plex", include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf")),
+    ("plex-semibold", include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf")),
+    ("plex-mono", include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")),
+    ("noto-sinhala", include_bytes!("../assets/fonts/NotoSansSinhala-Regular.ttf")),
+    ("noto-sinhala-bold", include_bytes!("../assets/fonts/NotoSansSinhala-Bold.ttf")),
+];
+
+/// The family of file text (proportional / monospace). The app's own title bar, buttons and tags keep egui's font.
+pub fn output_family(mono: bool) -> FontFamily {
+    FontFamily::Name(if mono { "output-mono" } else { "output" }.into())
+}
+
+pub fn output_font(size: f32) -> FontId {
+    FontId::new(size, output_family(false))
+}
+
+pub fn output_mono(size: f32) -> FontId {
+    FontId::new(size, output_family(true))
+}
+
+/// Make the labels in `ui` use the file-text fonts.
+pub fn use_output_fonts(ui: &mut egui::Ui) {
+    for (style, font) in ui.style_mut().text_styles.iter_mut() {
+        font.family = output_family(*style == egui::TextStyle::Monospace);
+    }
 }
 
 /// egui's fonts + the icon font + the given system fallback fonts (other scripts).
@@ -34,6 +94,21 @@ fn definitions(fallbacks: &[(String, egui::FontData)]) -> egui::FontDefinitions 
     );
     fonts.families.insert(icon_family(), vec!["phosphor".to_owned()]);
     fallback_fonts::add(&mut fonts, fallbacks);
+    for (name, data) in BUNDLED_FONTS {
+        fonts.font_data.insert(name.to_owned(), egui::FontData::from_static(data));
+    }
+    // Last resort for the app's own text too (a Sinhala file name on a computer without a Sinhala font).
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        if let Some(list) = fonts.families.get_mut(&family) {
+            list.push("noto-sinhala".to_owned());
+        }
+    }
+    // File text: IBM Plex first, then Sinhala, then everything the normal families can draw.
+    for (mono, first, base) in [(false, "plex", FontFamily::Proportional), (true, "plex-mono", FontFamily::Monospace)] {
+        let mut list = vec![first.to_owned(), "noto-sinhala".to_owned()];
+        list.extend(fonts.families.get(&base).cloned().unwrap_or_default());
+        fonts.families.insert(output_family(mono), list);
+    }
     // The font being previewed (font preview only): a family of its own, so it never changes the app's own text.
     if let Some(data) = PREVIEW_FONT.lock().ok().and_then(|g| g.clone()) {
         fonts.font_data.insert("preview-font".to_owned(), data);
@@ -155,10 +230,31 @@ pub fn install(ctx: &egui::Context, eager_heavy_fonts: bool) {
     });
 }
 
+/// Width of minimise / maximise / close.
+pub const WINDOW_BUTTON_WIDTH: f32 = 44.0;
+
+/// Minimise / maximise / close as Windows draws them: a full-height block with no gaps, red for close.
+/// `corner` rounds the top right so the close button follows the window's own corner.
+pub fn window_button(ui: &mut egui::Ui, rect: Rect, glyph: &str, tooltip: &str, corner: f32) -> Response {
+    let response = ui.interact(rect, ui.id().with(("window_button", glyph)), Sense::click());
+    let close = glyph == icons::X;
+    let fill = match (response.is_pointer_button_down_on(), response.hovered()) {
+        (true, _) if close => Color32::from_rgb(180, 20, 32),
+        (_, true) if close => Color32::from_rgb(232, 17, 35),
+        (true, _) => Color32::from_white_alpha(40),
+        (_, true) => Color32::from_white_alpha(24),
+        _ => Color32::TRANSPARENT,
+    };
+    ui.painter().rect_filled(rect, Rounding { ne: corner, ..Rounding::ZERO }, fill);
+    let color = if response.hovered() { Color32::WHITE } else { Color32::from_gray(215) };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::new(15.0, icon_family()), color);
+    response.on_hover_text(tooltip)
+}
+
 /// A flat icon button with a hover/active background. `active` shows it as toggled on.
 pub fn icon_button(ui: &mut egui::Ui, glyph: &str, tooltip: &str, active: bool, enabled: bool) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, response) = ui.allocate_exact_size(vec2(34.0, 30.0), sense);
+    let (rect, response) = ui.allocate_exact_size(vec2(30.0, 28.0), sense);
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         let pressed = enabled && response.is_pointer_button_down_on();
@@ -171,7 +267,7 @@ pub fn icon_button(ui: &mut egui::Ui, glyph: &str, tooltip: &str, active: bool, 
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, 7.0, fill);
+        ui.painter().rect_filled(rect, BUTTON_RADIUS, fill);
         let color = if !enabled {
             Color32::from_gray(85)
         } else if active {
@@ -182,7 +278,7 @@ pub fn icon_button(ui: &mut egui::Ui, glyph: &str, tooltip: &str, active: bool, 
             Color32::from_gray(205)
         };
         ui.painter()
-            .text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::new(18.0, icon_family()), color);
+            .text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::new(16.0, icon_family()), color);
     }
     if tooltip.is_empty() {
         response
@@ -277,7 +373,7 @@ pub fn floating_pager(
         .show(ctx, |ui| {
             egui::Frame::none()
                 .fill(Color32::from_rgba_unmultiplied(22, 22, 27, 205).gamma_multiply(alpha))
-                .rounding(Rounding::same(18.0))
+                .rounding(Rounding::same(10.0))
                 .inner_margin(Margin::symmetric(4.0, 2.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -294,12 +390,12 @@ pub fn floating_pager(
     (prev, next)
 }
 
-/// A round, borderless chevron button for the pager.
+/// A borderless chevron button for the pager.
 fn pager_button(ui: &mut egui::Ui, glyph: &str, enabled: bool, alpha: f32) -> bool {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), sense);
     if enabled && response.hovered() {
-        ui.painter().circle_filled(rect.center(), 14.0, Color32::from_white_alpha(26).gamma_multiply(alpha));
+        ui.painter().rect_filled(rect, BUTTON_RADIUS, Color32::from_white_alpha(26).gamma_multiply(alpha));
     }
     let tint = if enabled { Color32::from_gray(220) } else { Color32::from_gray(85) };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::new(14.0, icon_family()), tint.gamma_multiply(alpha));

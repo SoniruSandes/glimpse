@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    
+    <linearGradient id="folderBack" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F6B92B" />
+      <stop offset="100%" stop-color="#D99014" />
+    </linearGradient>
+
+    
+    <linearGradient id="folderFront" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFE680" />
+      <stop offset="55%" stop-color="#FFD452" />
+      <stop offset="100%" stop-color="#F5BE32" />
+    </linearGradient>
+
+    
+    <linearGradient id="folderHighlight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFF4B8" stop-opacity="0.9" />
+      <stop offset="100%" stop-color="#FFE680" stop-opacity="0" />
+    </linearGradient>
+
+    
+    <linearGradient id="metalSlider" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5F7FA" />
+      <stop offset="45%" stop-color="#C8CED6" />
+      <stop offset="100%" stop-color="#8B95A1" />
+    </linearGradient>
+
+    <linearGradient id="metalPull" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E6EBF0" />
+      <stop offset="50%" stop-color="#C1C8D1" />
+      <stop offset="100%" stop-color="#9BA3AE" />
+    </linearGradient>
+
+    <linearGradient id="trackBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#6B542E" />
+      <stop offset="50%" stop-color="#8C7141" />
+      <stop offset="100%" stop-color="#5E4826" />
+    </linearGradient>
+
+    
+    <filter id="zipShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="3" stdDeviation="2.5" flood-color="#7A5200" flood-opacity="0.35" />
+    </filter>
+  </defs>
+
+  
+  <path d="M 24 44
+           C 24 34, 32 26, 42 26
+           L 86 26
+           C 93 26, 99 29, 104 34
+           L 124 54
+           C 127 57, 131 58, 135 58
+           L 214 58
+           C 224 58, 232 66, 232 76
+           L 232 204
+           C 232 214, 224 222, 214 222
+           L 42 222
+           C 32 222, 24 214, 24 204 Z" fill="url(#folderBack)" />
+
+  
+  <path d="M 24 88
+           C 24 78, 32 70, 42 70
+           L 96 70
+           C 102 70, 108 68, 112 64
+           L 118 59
+           C 121 56, 125 55, 130 55
+           L 214 55
+           C 224 55, 232 63, 232 73
+           L 232 204
+           C 232 214, 224 222, 214 222
+           L 42 222
+           C 32 222, 24 214, 24 204 Z" fill="url(#folderFront)" />
+
+  
+  <path d="M 24 88
+           C 24 78, 32 70, 42 70
+           L 96 70
+           C 102 70, 108 68, 112 64
+           L 118 59
+           C 121 56, 125 55, 130 55
+           L 214 55
+           C 224 55, 232 63, 232 73
+           L 232 78
+           C 232 68, 224 60, 214 60
+           L 130 60
+           C 125 60, 121 61, 118 64
+           L 112 69
+           C 108 73, 102 75, 96 75
+           L 42 75
+           C 32 75, 24 83, 24 93 Z" fill="url(#folderHighlight)" />
+
+  
+  <path d="M 24 200 L 24 204 C 24 214, 32 222, 42 222 L 214 222 C 224 222, 232 214, 232 204 L 232 200 C 232 210, 224 217, 214 217 L 42 217 C 32 217, 24 210, 24 200 Z" fill="#D99816" opacity="0.45" />
+
+  
+  <rect x="24" y="130" width="208" height="22" fill="url(#trackBg)" />
+
+  
+  <g fill="#E9EDF2">
+    
+    <rect x="64" y="130" width="6" height="9" rx="1.5" />
+    <rect x="78" y="130" width="6" height="9" rx="1.5" />
+    <rect x="92" y="130" width="6" height="9" rx="1.5" />
+    <rect x="106" y="130" width="6" height="9" rx="1.5" />
+    <rect x="120" y="130" width="6" height="9" rx="1.5" />
+    <rect x="134" y="130" width="6" height="9" rx="1.5" />
+    <rect x="148" y="130" width="6" height="9" rx="1.5" />
+    <rect x="162" y="130" width="6" height="9" rx="1.5" />
+    <rect x="176" y="130" width="6" height="9" rx="1.5" />
+    <rect x="190" y="130" width="6" height="9" rx="1.5" />
+    <rect x="204" y="130" width="6" height="9" rx="1.5" />
+    
+    <rect x="71" y="143" width="6" height="9" rx="1.5" />
+    <rect x="85" y="143" width="6" height="9" rx="1.5" />
+    <rect x="99" y="143" width="6" height="9" rx="1.5" />
+    <rect x="113" y="143" width="6" height="9" rx="1.5" />
+    <rect x="127" y="143" width="6" height="9" rx="1.5" />
+    <rect x="141" y="143" width="6" height="9" rx="1.5" />
+    <rect x="155" y="143" width="6" height="9" rx="1.5" />
+    <rect x="169" y="143" width="6" height="9" rx="1.5" />
+    <rect x="183" y="143" width="6" height="9" rx="1.5" />
+    <rect x="197" y="143" width="6" height="9" rx="1.5" />
+    <rect x="211" y="143" width="6" height="9" rx="1.5" />
+  </g>
+
+  
+  <rect x="218" y="128" width="14" height="26" rx="3" fill="url(#metalSlider)" />
+  <rect x="220" y="131" width="3" height="20" rx="1" fill="#858E99" opacity="0.6" />
+
+  
+  <g filter="url(#zipShadow)">
+    
+    <rect x="24" y="125" width="40" height="32" rx="6" fill="url(#metalSlider)" />
+    
+    <rect x="28" y="131" width="8" height="20" rx="3" fill="#9AA3AE" opacity="0.7" />
+    
+    <rect x="52" y="130" width="8" height="22" rx="2" fill="#DCE1E7" />
+
+    
+    <path d="M 32 146
+             C 32 141, 36 138, 41 138
+             L 49 138
+             C 54 138, 58 141, 58 146
+             L 58 197
+             C 58 202, 54 206, 49 206
+             L 41 206
+             C 36 206, 32 202, 32 197 Z
+             M 41 153
+             L 49 153
+             L 49 163
+             L 41 163 Z" fill="url(#metalPull)" fill-rule="evenodd" />
+
+    
+    <rect x="34" y="140" width="22" height="64" rx="5" fill="none" stroke="#FFFFFF" stroke-width="1" opacity="0.5" />
+    
+    <rect x="41" y="153" width="8" height="10" rx="1.5" fill="#F8C842" opacity="0.85" />
+  </g>
+</svg>

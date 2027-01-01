@@ -53,6 +53,7 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
         // Text search runs on its own thread (see below), so this worker only passes the requests on.
         let mut ignored_search: Option<SearchJob> = None;
         let mut next_size = 1u32;
+        let mut width = RENDER_WIDTH;
         let forward = |req: PdfReq, queue: &mut Vec<u32>, thumbs: &mut Vec<u32>, ignored: &mut Option<SearchJob>| match req {
             PdfReq::Search { id, query, case } => {
                 let _ = search_tx.send((id, query, case));
@@ -63,12 +64,14 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
             let idle_work = next_size < count || !thumbs.is_empty();
             if queue.is_empty() && !idle_work {
                 match req_rx.recv() {
+                    Ok(PdfReq::Width(w)) => width = w,
                     Ok(req) => forward(req, &mut queue, &mut thumbs, &mut ignored_search),
                     Err(_) => return,
                 }
             }
             loop {
                 match req_rx.try_recv() {
+                    Ok(PdfReq::Width(w)) => width = w,
                     Ok(req) => forward(req, &mut queue, &mut thumbs, &mut ignored_search), // newest request wins
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return,
@@ -77,7 +80,7 @@ pub fn open(path: &Path, ctx: &egui::Context, password: Option<&str>) -> Result<
 
             if !queue.is_empty() {
                 let page = queue.remove(0);
-                if let Ok(image) = render_page(&doc, page, RENDER_WIDTH) {
+                if let Ok(image) = render_page(&doc, page, width) {
                     if resp_tx.send(PdfMsg::Page(page, image)).is_err() {
                         return;
                     }

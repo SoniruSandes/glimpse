@@ -2237,6 +2237,15 @@ impl ModelView {
         }
     }
 
+    /// Returns whether the list was showing.
+    pub fn close_help(&mut self) -> bool {
+        std::mem::take(&mut self.help)
+    }
+
+    pub fn toggle_help(&mut self) {
+        self.help = !self.help;
+    }
+
     fn help_text(&self) -> String {
         let mut s = String::new();
         s.push_str("Mouse\n");
@@ -2262,7 +2271,9 @@ impl ModelView {
         if self.has_backdrop {
             s.push_str("  B                      Show / hide extras (floor, dome, unused objects)\n");
         }
-        s.push_str("  H                      This help");
+        s.push_str("  H  F1                  This help\n");
+        s.push_str("  F2                     Show / hide the status bar\n");
+        s.push_str("  P                      Pin the window");
         s
     }
 
@@ -2333,7 +2344,7 @@ impl ModelView {
             painter.text(
                 rect.left_bottom() + vec2(12.0, -10.0),
                 Align2::LEFT_BOTTOM,
-                "Drag: rotate  ·  Right-drag: pan  ·  Wheel: zoom  ·  H: shortcuts",
+                "Drag: rotate  ·  Right-drag: pan  ·  Wheel: zoom  ·  F1: shortcuts",
                 FontId::proportional(12.5),
                 Color32::from_white_alpha(110),
             );

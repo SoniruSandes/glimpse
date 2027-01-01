@@ -1,4 +1,4 @@
-# <img src="https://raw.githubusercontent.com/SoniruSandes/glimpse/main/icons/app.ico" height="36" align="absmiddle">&nbsp;&nbsp;Glimpse (Quick-look) v1.0
+# <img src="https://raw.githubusercontent.com/SoniruSandes/glimpse/main/icons/app.ico" height="36" align="absmiddle">&nbsp;&nbsp;Glimpse (Quick-look) v1.0.1
 
 Spacebar file previewer for **Windows** and **Linux**. Lightwieght and 300+ file formats support.
 
@@ -139,17 +139,18 @@ Without libmpv / libpdfium everything else works; those file types show a messag
 
 | Where | Keys / mouse |
 |---|---|
-| Any preview | **P** or the pin button: keep this window open as a normal window. Space / Esc close an unpinned preview. **Right-click the title bar of a pinned window:** *Stays on Top*. |
-| Images | Phone photos open upright (EXIF orientation). **Left / Right** browse the images of the folder (wraps around; sorted "img2" before "img10"); pinch or Ctrl+scroll, **Alt+scroll**, **Alt +/-** zoom; Alt+0 fit; double-click 100%; drag to pan |
+| Text and code | Drag to select (scrolls at the edges); double-click word, **Ctrl+click** sentence, triple-click paragraph, **Shift+click** extends; **Ctrl+A** all, **Ctrl+C** copy |
+| Any preview | **F1** shows the shortcuts for the open file. **F2** hides / shows the status bar (remembered). **P** or the pin button: keep this window open as a normal window. Space / Esc close an unpinned preview. **Right-click the title bar of a pinned window:** *Stays on Top*. |
+| Images | Phone photos open upright (EXIF orientation). **Left / Right** browse the images of the folder (wraps around), **in the order the file manager shows them** (Explorer's current sort; GNOME Files' setting for the folder; else newest first); pinch or Ctrl+scroll, **Alt+scroll**, **Alt +/-** zoom; Alt+0 fit; double-click 100%; drag to pan |
 | SVG | shown rendered (pure Rust, resvg) and browsable with the other images |
 | PDF | wheel scrolls all pages; page pill or PgUp/PgDn/Left/Right/Home/End; password prompt with recent passwords. And D to change the page theme |
 | Word / PowerPoint | wheel; page pill (Word pages are approximate) |
 | Folders / archives | Click the card's icon to browse. Up/Down, double-click or Enter to open folders, Backspace = up |
-| Audio / video | Play/Pause, seek bar, Mute, volume; click the picture to play/pause. Enter or K play/pause (Space too in a hand-pinned window), Left/Right 5 s, +/- volume, M mute, Home restart. **F11** full screen, **J** cycle subtitles, **A** next audio track (menus in the status bar). Audio: the waveform is clickable to seek; the title-bar icon opens the **mini player** |
+| Audio / video | Play/Pause, seek bar, Mute, volume; click the picture to play/pause. Enter or K play/pause (Space too in a hand-pinned window), Left/Right 5 s, +/- volume, M mute, Home restart. **F11** full screen, **J** cycle subtitles, **A** next audio track (menus in the status bar). Audio: live seven-band music bars; the title-bar icon opens the **mini player** |
 | Fonts | Type in the box to try your own text; typing never closes the preview |
 | Find | **Ctrl+F** in text, code, Markdown, PDF, Word, Excel and PowerPoint: Enter / Shift+Enter or F3 next / previous, Esc closes |
 | HTML | eye = web view (Windows), `</>` = code, arrow = open in browser |
-| 3D | H to see keeyborad controls
+| 3D | **F1** or **H** shows the keyboard controls |
 
 ## Memory limits
 

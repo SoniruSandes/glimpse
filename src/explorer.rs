@@ -15,9 +15,9 @@ use windows::{
             Shell::{
                 IFolderView, IShellBrowser, IShellItemArray, IShellLinkW, IShellWindows, ShellLink, ShellWindows,
                 SID_STopLevelBrowser,
-                SIGDN_FILESYSPATH, SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+                SIGDN_FILESYSPATH, SVGIO_ALLVIEW, SVGIO_FLAG_VIEWORDER, SVGIO_SELECTION, _SVGIO, SWC_DESKTOP, SWFO_NEEDDISPATCH,
             },
-            WindowsAndMessaging::{GetAncestor, IsWindowVisible, GA_ROOT},
+            WindowsAndMessaging::{GetAncestor, GetWindow, IsWindowVisible, GA_ROOT, GW_HWNDPREV},
         },
     },
 };
@@ -50,6 +50,54 @@ pub fn selected_file(target: Target) -> Option<(PathBuf, bool)> {
         }
         Some((path, false))
     }
+}
+
+/// Every item, in the order shown, of the Explorer window (or the desktop) in which `file` is the selected item.
+/// `None` if there is no such window. The thread must have COM initialised.
+pub fn view_order(file: &Path) -> Option<Vec<PathBuf>> {
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
+        let wanted = file.to_string_lossy().to_lowercase();
+        let selects = |browser: &IShellBrowser| {
+            first_selected_path(browser).is_some_and(|p| p.to_string_lossy().to_lowercase() == wanted)
+        };
+        // Several windows (or tabs) may have it selected: a visible tab first, then the window nearest the front.
+        let mut found: Vec<((bool, usize), IShellBrowser)> = Vec::new();
+        for i in 0..windows.Count().ok()? {
+            let Ok(dispatch) = windows.Item(&VARIANT::from(i)) else { continue };
+            let Ok(provider) = dispatch.cast::<IServiceProvider>() else { continue };
+            let Ok(browser) = provider.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else { continue };
+            let Ok(tab) = browser.GetWindow() else { continue };
+            if selects(&browser) {
+                found.push(((!IsWindowVisible(tab).as_bool(), depth(GetAncestor(tab, GA_ROOT))), browser));
+            }
+        }
+        found.sort_by_key(|(rank, _)| *rank);
+        let browser = match found.into_iter().next() {
+            Some((_, browser)) => browser,
+            None => desktop_browser(&windows).filter(|b| selects(b))?,
+        };
+        let view = browser.QueryActiveShellView().ok()?;
+        let folder_view: IFolderView = view.cast().ok()?;
+        let in_view_order = _SVGIO(SVGIO_ALLVIEW.0 | SVGIO_FLAG_VIEWORDER.0);
+        let items: IShellItemArray = folder_view.Items(in_view_order).ok()?;
+        let count = items.GetCount().ok()?;
+        Some((0..count).filter_map(|i| item_path(&items, i)).collect())
+    }
+}
+
+/// How many windows are in front of this one.
+unsafe fn depth(window: HWND) -> usize {
+    let mut above = window;
+    let mut n = 0;
+    while n < 10_000 {
+        match GetWindow(above, GW_HWNDPREV) {
+            Ok(next) if !next.is_invalid() => above = next,
+            _ => break,
+        }
+        n += 1;
+    }
+    n
 }
 
 /// Where a .lnk shortcut really points.
@@ -106,7 +154,12 @@ unsafe fn first_selected_path(browser: &IShellBrowser) -> Option<PathBuf> {
     if items.GetCount().ok()? == 0 {
         return None;
     }
-    let name = items.GetItemAt(0).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    item_path(&items, 0)
+}
+
+/// The file system path of one item (virtual items such as the Recycle Bin have none).
+unsafe fn item_path(items: &IShellItemArray, index: u32) -> Option<PathBuf> {
+    let name = items.GetItemAt(index).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
     let path = name.to_string().ok();
     CoTaskMemFree(Some(name.0 as *const c_void));
     path.map(PathBuf::from)
